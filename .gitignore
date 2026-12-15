@@ -1,0 +1,35 @@
+# 构建产物
+/target/
+**/*.rs.bk
+*.pdb
+
+# 密钥与签名（以后做代码签名用，绝不入库）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+
+# 运行时产物（正式路径在 %LOCALAPPDATA%\Pingfeng\，这里防止调试时落在仓库里）
+*.log
+*.journal
+logs/
+
+# 打包产物
+/dist/
+*.zip
+
+# 编辑器和系统
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 本地覆盖用的规则文件（默认规则在 rules/ 下，要提交）
+rules.local.json
+
+# 原型包（界面、视觉、验收用例、实测记录）只在本地，不入库
+/docs/fangshesi-prototype-pack/

@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "timing": {
+    "warnTimeoutMs": 2000,
+    "endGraceMs": 150,
+    "intentMs": 1000,
+    "pauseMinutes": 60,
+    "audioRescanMs": 500
+  },
+  "meetingApps": [
+    {
+      "id": "feishu",
+      "name": "飞书",
+      "exe": ["Feishu.exe", "Lark.exe"],
+      "warnClasses": ["WGCHelperWindow", "Magnifier"],
+      "startClasses": ["LarkSSPromptDesktop"],
+      "popups": [
+        {
+          "class": "Chrome_WidgetWin_1",
+          "titleEmpty": true,
+          "maxWidth": 640,
+          "maxHeight": 240,
+          "corner": "bottomRight",
+          "requireTopmostOrTool": true
+        }
+      ]
+    },
+    { "id": "tencent_meeting", "name": "腾讯会议", "exe": ["wemeetapp.exe", "WeMeet.exe"], "warnClasses": [], "startClasses": [], "popups": [] },
+    { "id": "dingtalk", "name": "钉钉", "exe": ["DingTalk.exe"], "warnClasses": [], "startClasses": [], "popups": [] },
+    { "id": "teams", "name": "Teams", "exe": ["ms-teams.exe", "Teams.exe"], "warnClasses": [], "startClasses": [], "popups": [] },
+    { "id": "zoom", "name": "Zoom", "exe": ["Zoom.exe"], "warnClasses": [], "startClasses": [], "popups": [] }
+  ],
+  "protectedApps": [
+    { "id": "wechat", "name": "微信", "exe": ["Weixin.exe", "WeChat.exe"], "enabled": true },
+    { "id": "qq", "name": "QQ", "exe": ["QQ.exe"], "enabled": true }
+  ],
+  "neverMute": ["Feishu.exe", "Lark.exe", "wemeetapp.exe", "WeMeet.exe", "DingTalk.exe", "ms-teams.exe", "Teams.exe", "Zoom.exe"],
+  "shellClasses": ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland"]
+}

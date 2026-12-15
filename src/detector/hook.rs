@@ -1,0 +1,145 @@
+//! 钩子线程：SetWinEventHook（OUTOFCONTEXT | SKIPOWNPROCESS）+ 自己的消息循环。
+//!
+//! 每个窗口事件：先给共享识别（产生状态机输入），再给 guard 快路径（保护中就地隐藏）。
+//! 跨进程 ShowWindow 是同步调用，等待期间回调会重入，所以沿用验证程序的做法：
+//! 事件先入 PENDING 队列，最外层那次回调统一处理，内层直接返回。
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use crossbeam_channel::Sender;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_USER,
+};
+
+use super::share::ShareDetector;
+use crate::core::{Event, Shared};
+use crate::guard::fast::FastGuard;
+use crate::win::{self, process::Classifier};
+
+struct HookState {
+    shared: Arc<Shared>,
+    tx: Sender<Event>,
+    classifier: Classifier,
+    share: ShareDetector,
+    guard: FastGuard,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
+    static PENDING: RefCell<VecDeque<(HWND, u32, u32)>> = const { RefCell::new(VecDeque::new()) };
+}
+
+unsafe extern "system" fn on_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    event_time: u32,
+) {
+    if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
+        return;
+    }
+    // 只看顶层窗口；销毁时窗口可能已经没了父子关系，直接放过去按句柄判断
+    if event != EVENT_OBJECT_DESTROY && !win::is_top_level(hwnd) {
+        return;
+    }
+    PENDING.with(|p| p.borrow_mut().push_back((hwnd, event, event_time)));
+    STATE.with(|cell| {
+        // 借不到说明是重入：外层循环会处理刚入队的事件
+        let Ok(mut b) = cell.try_borrow_mut() else { return };
+        let Some(st) = b.as_mut() else { return };
+        while let Some((hwnd, event, t)) = PENDING.with(|p| p.borrow_mut().pop_front()) {
+            // 回调里绝不能 panic 外溢到系统
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(st, hwnd, event, t)));
+        }
+    });
+}
+
+fn handle(st: &mut HookState, hwnd: HWND, event: u32, event_time: u32) {
+    if st.guard.sync(&st.shared) {
+        st.classifier.clear();
+    }
+    let pid = if event == EVENT_OBJECT_DESTROY { 0 } else { win::window_pid(hwnd) };
+    let info = (pid != 0).then(|| st.classifier.get(pid));
+    let info = info.as_deref();
+
+    // 销毁事件拿不到 pid，只对 CREATE/SHOW/HIDE 以外的情况按句柄处理
+    if let Some(input) = st.share.on_event(&st.shared.rules, event, hwnd, info) {
+        let _ = st.tx.send(Event::Input(input));
+    }
+    if event == EVENT_OBJECT_CREATE {
+        return;
+    }
+    if let Some(ev) = st.guard.on_event(&st.shared, event, hwnd, info, event_time) {
+        let _ = st.tx.send(ev);
+    }
+}
+
+/// 起钩子线程，返回线程句柄和线程 id（退出时投 WM_QUIT）。
+pub fn spawn(shared: Arc<Shared>, tx: Sender<Event>) -> std::io::Result<(JoinHandle<()>, u32)> {
+    let (id_tx, id_rx) = std::sync::mpsc::channel();
+    let h = std::thread::Builder::new().name("hook".into()).spawn(move || {
+        let mut msg = MSG::default();
+        unsafe {
+            let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+            let _ = id_tx.send(GetCurrentThreadId());
+        }
+        let mut st = HookState {
+            classifier: Classifier::new(shared.rules.clone()),
+            shared,
+            tx,
+            share: ShareDetector::default(),
+            guard: FastGuard::default(),
+        };
+        // 屏风启动时如果已经在共享，补发共享开始
+        for input in st.share.initial_scan(&st.shared.rules, &mut st.classifier) {
+            tracing::info!("启动时发现正在共享：{input:?}");
+            let _ = st.tx.send(Event::Input(input));
+        }
+        STATE.with(|c| *c.borrow_mut() = Some(st));
+
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let hooks: Vec<HWINEVENTHOOK> = unsafe {
+            vec![
+                // CREATE(8000) DESTROY(8001) SHOW(8002) HIDE(8003)
+                SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, None, Some(on_event), 0, 0, flags),
+                SetWinEventHook(
+                    EVENT_SYSTEM_MINIMIZESTART,
+                    EVENT_SYSTEM_MINIMIZEEND,
+                    None,
+                    Some(on_event),
+                    0,
+                    0,
+                    flags,
+                ),
+            ]
+        };
+        if hooks.iter().any(|h| h.0.is_null()) {
+            tracing::error!("窗口事件钩子安装失败，屏风无法工作");
+        } else {
+            tracing::info!("窗口事件钩子已安装");
+        }
+        unsafe {
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            for h in hooks {
+                if !h.0.is_null() {
+                    let _ = UnhookWinEvent(h);
+                }
+            }
+        }
+        STATE.with(|c| *c.borrow_mut() = None);
+    })?;
+    Ok((h, id_rx.recv().unwrap_or(0)))
+}

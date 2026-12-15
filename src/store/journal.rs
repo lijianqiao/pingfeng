@@ -1,0 +1,270 @@
+//! 恢复日志 recovery.journal（JSON Lines）。
+//!
+//! 每次隐藏窗口、静音之前追加一条记录；恢复后追加一条 restored；
+//! 整轮恢复完归档成 .done（保留最近 5 份）并清空当前日志。
+//! 程序崩溃或被杀后，下次启动读这个文件，把没恢复的逆序恢复。
+
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// 归档的 .done 恢复日志保留几份（系统设计「恢复与崩溃恢复」）
+pub const KEEP_DONE: usize = 5;
+
+/// 窗口位置，对应 Win32 WINDOWPLACEMENT，存成平台无关的结构。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Placement {
+    pub flags: u32,
+    pub show_cmd: u32,
+    pub min: (i32, i32),
+    pub max: (i32, i32),
+    /// left, top, right, bottom
+    pub normal: (i32, i32, i32, i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowKind {
+    /// 普通窗口：共享结束要恢复
+    Window,
+    /// 消息弹窗、托盘预览：只藏不恢复（过时的弹窗再弹出来反而奇怪）
+    Popup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRecord {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub exe: String,
+    pub class: String,
+    pub kind: WindowKind,
+    pub placement: Placement,
+    /// 记录时距开机的毫秒数
+    pub at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioRecord {
+    /// 设备 id | 会话实例 id，进程活着时稳定
+    pub key: String,
+    pub pid: u32,
+    pub exe: String,
+    pub prev_mute: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Entry {
+    Window(WindowRecord),
+    Audio(AudioRecord),
+    RestoredWindow { hwnd: u64 },
+    RestoredAudio { key: String },
+}
+
+/// 日志里还没恢复的项，按写入顺序。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Pending {
+    pub windows: Vec<WindowRecord>,
+    pub audio: Vec<AudioRecord>,
+    /// 读不懂的行数（截断的最后一行等）
+    pub bad_lines: usize,
+}
+
+impl Pending {
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty() && self.audio.is_empty()
+    }
+}
+
+/// 解析日志文本，算出还没恢复的项。同一个 hwnd 多次记录只留第一次（原始位置）。
+pub fn pending_from_text(text: &str) -> Pending {
+    let mut entries = Vec::new();
+    let mut bad = 0;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        match serde_json::from_str::<Entry>(line) {
+            Ok(e) => entries.push(e),
+            Err(_) => bad += 1,
+        }
+    }
+    let mut restored_w = HashSet::new();
+    let mut restored_a = HashSet::new();
+    for e in &entries {
+        match e {
+            Entry::RestoredWindow { hwnd } => {
+                restored_w.insert(*hwnd);
+            }
+            Entry::RestoredAudio { key } => {
+                restored_a.insert(key.clone());
+            }
+            _ => {}
+        }
+    }
+    let mut out = Pending { bad_lines: bad, ..Default::default() };
+    let mut seen_w = HashSet::new();
+    let mut seen_a = HashSet::new();
+    for e in entries {
+        match e {
+            Entry::Window(w) if !restored_w.contains(&w.hwnd) && seen_w.insert(w.hwnd) => out.windows.push(w),
+            Entry::Audio(a) if !restored_a.contains(&a.key) && seen_a.insert(a.key.clone()) => out.audio.push(a),
+            _ => {}
+        }
+    }
+    out
+}
+
+pub struct Journal {
+    path: PathBuf,
+    file: File,
+}
+
+impl Journal {
+    pub fn open(path: &Path) -> io::Result<Journal> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        Ok(Journal { path: path.to_path_buf(), file })
+    }
+
+    #[allow(dead_code)] // 目前只有单测用
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 追加一条并立刻落到系统缓存。进程被杀也不会丢（断电丢了也无所谓，窗口状态也没了）。
+    pub fn append(&mut self, e: &Entry) -> io::Result<()> {
+        let mut line = serde_json::to_string(e).map_err(io::Error::other)?;
+        line.push('\n');
+        self.file.write_all(line.as_bytes())?;
+        self.file.flush()
+    }
+
+    #[allow(dead_code)] // 目前只有单测用
+    pub fn read_pending(&self) -> io::Result<Pending> {
+        read_pending(&self.path)
+    }
+
+    /// 全部恢复完后清空。
+    pub fn clear(&mut self) -> io::Result<()> {
+        // Windows 上追加模式的句柄没有截断权限（不带 FILE_WRITE_DATA），另开一个写句柄截断。
+        // 追加句柄之后照样写在文件末尾；音频线程另开的追加句柄同理。
+        OpenOptions::new().write(true).truncate(true).open(&self.path)?;
+        Ok(())
+    }
+
+    /// 全部恢复完后归档：复制成 recovery.<stamp>.done，清空当前日志，只留最近 keep 份供排查。
+    /// 用「复制 + 清空」而不是改名：core 和音频线程的追加句柄一直开着，改名后它们会写进旧文件。
+    /// stamp 要按时间排序后字典序也有序（如 20261215-153000-123）。
+    pub fn archive(&mut self, stamp: &str, keep: usize) -> io::Result<()> {
+        if std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0) == 0 {
+            return Ok(());
+        }
+        let dir = self.path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        std::fs::copy(&self.path, dir.join(format!("recovery.{stamp}.done")))?;
+        self.clear()?;
+        let mut done: Vec<PathBuf> = std::fs::read_dir(&dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("recovery.") && n.ends_with(".done"))
+            })
+            .collect();
+        done.sort();
+        let extra = done.len().saturating_sub(keep);
+        for old in &done[..extra] {
+            std::fs::remove_file(old)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn read_pending(path: &Path) -> io::Result<Pending> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(pending_from_text(&t)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Pending::default()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(hwnd: u64, x: i32) -> WindowRecord {
+        WindowRecord {
+            hwnd,
+            pid: 42,
+            exe: "Weixin.exe".into(),
+            class: "Qt51514QWindowIcon".into(),
+            kind: WindowKind::Window,
+            placement: Placement { show_cmd: 1, normal: (x, 0, x + 100, 100), ..Default::default() },
+            at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn pending_skips_restored_and_keeps_first_record() {
+        let a = AudioRecord { key: "dev|s1".into(), pid: 42, exe: "Weixin.exe".into(), prev_mute: false };
+        let lines = [
+            Entry::Window(w(1, 10)),
+            Entry::Window(w(2, 20)),
+            Entry::Audio(a.clone()),
+            Entry::Window(w(1, 99)), // 放行后又被重新隐藏，保留最初的位置
+            Entry::RestoredWindow { hwnd: 2 },
+        ];
+        let text: String = lines.iter().map(|e| serde_json::to_string(e).unwrap() + "\n").collect();
+        let p = pending_from_text(&format!("{}{{\"op\":\"window\",\"hw", text)); // 末行被截断
+        assert_eq!(p.windows, vec![w(1, 10)]);
+        assert_eq!(p.audio, vec![a]);
+        assert_eq!(p.bad_lines, 1);
+    }
+
+    #[test]
+    fn journal_roundtrip_and_clear() {
+        let dir = std::env::temp_dir().join(format!("pingfeng-journal-{}", std::process::id()));
+        let path = dir.join("recovery.journal");
+        let _ = std::fs::remove_file(&path);
+        let mut j = Journal::open(&path).unwrap();
+        j.append(&Entry::Window(w(7, 0))).unwrap();
+        assert_eq!(j.read_pending().unwrap().windows.len(), 1);
+        j.append(&Entry::RestoredWindow { hwnd: 7 }).unwrap();
+        assert!(j.read_pending().unwrap().is_empty());
+        j.append(&Entry::Window(w(8, 0))).unwrap();
+        j.clear().unwrap();
+        assert!(j.read_pending().unwrap().is_empty());
+        // 清空后继续追加仍然可用
+        j.append(&Entry::Window(w(9, 0))).unwrap();
+        assert_eq!(j.read_pending().unwrap().windows[0].hwnd, 9);
+    }
+
+    #[test]
+    fn archive_keeps_latest_and_clears() {
+        let dir = std::env::temp_dir().join(format!("pingfeng-archive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("recovery.journal");
+        let mut j = Journal::open(&path).unwrap();
+        // 空日志不归档
+        j.archive("20261215-000000-000", 2).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        for i in 1..=3 {
+            j.append(&Entry::Window(w(i, 0))).unwrap();
+            j.archive(&format!("20261215-00000{i}-000"), 2).unwrap();
+        }
+        assert!(j.read_pending().unwrap().is_empty());
+        let mut names: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["recovery.20261215-000002-000.done", "recovery.20261215-000003-000.done", "recovery.journal"]
+        );
+        // 归档内容就是当时的日志
+        let last = read_pending(&dir.join("recovery.20261215-000003-000.done")).unwrap();
+        assert_eq!(last.windows[0].hwnd, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

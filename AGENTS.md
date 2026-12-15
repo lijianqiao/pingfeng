@@ -1,0 +1,93 @@
+# AGENTS.md · 屏风（Pingfeng）
+
+给在本仓库里干活的 AI 编码助手和协作者看的约定。先读这份，再动代码。
+
+## 项目是什么
+
+屏风是 Windows 托盘小工具：开会共享屏幕时，自动把聊天窗口、消息弹窗藏起来，把聊天软件静音；共享结束后原样恢复。
+
+- 平台：Windows 10 2004+ / Windows 11，x64。
+- 语言：Rust（edition 2024），单 crate，产物是一个 exe。
+- 界面（v0.3 起）：Win32 + Direct2D / DirectWrite / DirectComposition 自绘。**不要引入** Slint、Tauri、Electron、WebView、egui 等框架，内存和 CPU 占用是硬指标。
+- 规格以 `docs/屏风 系统设计.md` 为准，改行为前先对照它；实现和它冲突时先问项目所有者，或先改文档。原型包（界面、视觉、验收用例）只在本地，不入库。
+
+## 当前进度
+
+| 里程碑 | 内容 | 状态 |
+|---|---|---|
+| v0.1 | 核心：共享检测、隐藏/放行/恢复、静音、恢复日志。无界面，看控制台和日志验证 | 进行中 |
+| v0.2 | 自用一周：托盘、热键、崩溃恢复、看门狗、开机启动 | |
+| v0.3 | Direct2D 界面：设置、战报、关于 | |
+| v1.0 | 正式版 | |
+
+## 目录
+
+```
+build.rs              把 assets/pingfeng.manifest 嵌进 exe（MSVC）
+assets/               manifest，以后放图标
+rules/default.json    默认识别规则，编译进 exe；可被 %LOCALAPPDATA%\Pingfeng\rules.json 覆盖
+src/
+  main.rs             入口：日志、单实例、启动恢复、起线程、收尾
+  logging.rs          tracing：控制台 + %LOCALAPPDATA%\Pingfeng\logs\ 按天滚动
+  core/               状态机（machine.rs，纯逻辑可单测）+ core 线程（runtime.rs）+ 线程间共享状态
+  detector/           钩子线程：WinEvent 钩子、共享信号识别、鼠标意图（点任务栏/托盘）
+  guard/              窗口：枚举、记录位置、隐藏、恢复、快路径判断（放行/重新隐藏）
+  muter/              音频线程：Core Audio 按进程静音/恢复
+  restorer/           崩溃恢复：读恢复日志，逆序恢复窗口和声音
+  store/              路径、规则、恢复日志读写
+  ui/                 v0.1 只有消息循环和全局热键；托盘和窗口在 v0.2/v0.3
+  win/                Win32 小工具：窗口信息、进程识别、单实例锁、时钟
+```
+
+## 线程模型（必须遵守）
+
+四个线程，只通过 crossbeam channel 和 `core::Shared` 里的原子量通信：
+
+1. **主线程（ui）**：Win32 消息循环、全局热键 Ctrl+Alt+H（待命 ↔ 手动保护；共享中、预警中、暂停中无效）、控制台关闭处理。暂停 1 小时由 v0.2 托盘菜单触发。
+2. **钩子线程（detector）**：`SetWinEventHook(OUTOFCONTEXT | SKIPOWNPROCESS)`。识别共享开始/结束；保护中新出现的窗口在回调里直接 `SW_HIDE`（快路径）。
+3. **core 线程**：唯一能改运行状态的地方。状态机、批量隐藏/恢复、写恢复日志。
+4. **音频线程（muter）**：COM MTA，静音/恢复，保护期间每 0.5 秒补扫新会话。
+
+另有一个意图线程只装 `WH_MOUSE_LL`，记录最近一次点任务栏/托盘的时刻，和钩子线程分开，避免钩子线程卡在跨进程 `ShowWindow` 时拖慢全系统鼠标。
+
+硬规则：
+
+- **快路径不写盘、不打日志、不做重活**。钩子回调里只读原子量和本线程缓存，隐藏后把结果发给 core，由 core 写日志和恢复日志。
+- **先写恢复日志，再动手**。core 和音频线程在隐藏窗口、静音之前追加一条记录；快路径隐藏的窗口由 core 收到消息后立即补记。
+- **结束保护时先关快路径（`guard_active = false`），再恢复窗口**，否则刚恢复的窗口会被快路径再藏回去。
+- 回调可能重入（跨进程 `ShowWindow` 是同步的），沿用 PENDING 队列模式，不要在回调里持有 `RefCell` 借用时调用会重入的 API。
+- 永远不静音会议软件（`rules.neverMute` 和 `meetingApps` 里的进程）。
+- 共享期间本工具不得出现任何可见提示（静默原则，见系统设计「界面层」）。
+
+## 构建和验证
+
+```powershell
+cargo build                   # 调试版
+cargo build --release         # 发布版（lto + strip，panic=unwind）
+cargo test                    # 状态机、规则、恢复日志的单元测试
+cargo clippy --all-targets
+cargo fmt
+
+.\target\release\pingfeng.exe             # 运行，控制台看日志
+.\target\release\pingfeng.exe --recover   # 只按恢复日志恢复一次然后退出
+```
+
+- 只用 MSVC 工具链（`x86_64-pc-windows-msvc`）。manifest 靠 MSVC 链接器嵌入。
+- 运行时文件：`%LOCALAPPDATA%\Pingfeng\`（`logs\`、`recovery.journal`、归档的 `recovery.*.done`（留最近 5 份）、可选 `rules.json`）。
+- 日志级别：环境变量 `PINGFENG_LOG`，例如 `PINGFENG_LOG=debug`。
+- 平台相关代码都在 `#[cfg(windows)]` 后面；`core/machine.rs`、`store/` 是纯逻辑，在任何平台都能 `cargo test`。
+
+## 编码约定
+
+- 注释、日志、用户可见文案用中文；标识符用英文。
+- 加依赖用 `cargo add`，不要手改版本号。新依赖先想清楚体积和是否必须。
+- `unsafe` 只包住 Win32 调用本身，块要小；每个 `unsafe fn` 写清楚前提。
+- 错误：模块内部用 `thiserror` 定义，应用层用 `anyhow`。钩子回调和线程边界不能 panic 外溢（`catch_unwind` 或直接吞掉错误）。
+- 窗口类名、进程名只放在 `rules/default.json`，不要硬编码在逻辑里；类名匹配用前缀/后缀，不写死版本号（微信的 `Qt51514...` 会随 Qt 版本变）。
+- 提交前跑 `cargo fmt`、`cargo clippy`、`cargo test`。
+
+## Git
+
+- 单人开发，直接在 `master` 上提交。
+- 提交信息用中文，一句话说清改了什么；**不要**加任何 AI 署名或 Co-Authored-By 行。
+- 不提交 `target/`、日志、恢复日志、本地规则覆盖文件。

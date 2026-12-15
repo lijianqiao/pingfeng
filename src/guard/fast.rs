@@ -1,0 +1,125 @@
+//! 快路径：在钩子线程的 WinEvent 回调里直接决定藏不藏，不经过 core。
+//!
+//! 规则（2026-12-15 定，见 docs 原型包 02 恢复规则）：
+//! - 保护中，受保护程序新显示的窗口立即隐藏。
+//! - 你刚点了任务栏/托盘（1 秒内），随后出现的普通窗口放行；托盘预览、弹窗（置顶/工具窗）一律藏。
+//! - 放行的窗口一最小化，立即重新隐藏；被关掉（隐藏或销毁）就不再恢复它。
+//! - 会议软件自己的消息通知按 popups 规则藏。
+//!
+//! 这里不写盘、不打日志，结果作为 Event 交给 core。
+
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+};
+
+use super::window::{capture, hide, is_tool_window, matches_popup};
+use crate::core::{Event, Shared};
+use crate::store::journal::WindowKind;
+use crate::win::{self, process::ProcInfo};
+
+#[derive(Default)]
+pub struct FastGuard {
+    released: HashSet<u64>,
+    generation: u64,
+}
+
+impl FastGuard {
+    /// 新一轮保护开始或结束时清掉放行表。返回 true 表示换代了（调用方顺便清进程缓存）。
+    pub fn sync(&mut self, shared: &Shared) -> bool {
+        let g = shared.generation.load(Ordering::Acquire);
+        if g != self.generation {
+            self.generation = g;
+            self.released.clear();
+            return true;
+        }
+        false
+    }
+
+    pub fn on_event(
+        &mut self,
+        shared: &Shared,
+        event: u32,
+        hwnd: HWND,
+        info: Option<&ProcInfo>,
+        event_time: u32,
+    ) -> Option<Event> {
+        if !shared.guard_active() {
+            return None;
+        }
+        let raw = win::raw_of(hwnd);
+
+        // 放行的窗口被关掉：DESTROY 时可能已经取不到 pid，所以先按句柄判断
+        if (event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_DESTROY) && self.released.remove(&raw) {
+            let exe = info.map(|i| i.exe.clone()).unwrap_or_default();
+            let rec = capture(hwnd, win::window_pid(hwnd), &exe, WindowKind::Window);
+            return Some(Event::Rehidden { rec, closed: true });
+        }
+
+        let info = info?;
+        if info.is_target() {
+            return self.on_target(shared, event, hwnd, raw, info, event_time);
+        }
+        if let Some(app) = &info.meeting
+            && event == EVENT_OBJECT_SHOW
+        {
+            return meeting_popup(shared, hwnd, app, info, event_time);
+        }
+        None
+    }
+
+    fn on_target(
+        &mut self,
+        shared: &Shared,
+        event: u32,
+        hwnd: HWND,
+        raw: u64,
+        info: &ProcInfo,
+        event_time: u32,
+    ) -> Option<Event> {
+        let pid = win::window_pid(hwnd);
+        if event == EVENT_SYSTEM_MINIMIZESTART {
+            if !self.released.remove(&raw) {
+                return None;
+            }
+            let rec = capture(hwnd, pid, &info.exe, WindowKind::Window);
+            hide(hwnd);
+            return Some(Event::Rehidden { rec, closed: false });
+        }
+        if event != EVENT_OBJECT_SHOW && event != EVENT_SYSTEM_MINIMIZEEND {
+            return None;
+        }
+        if self.released.contains(&raw) || !win::visible(hwnd) {
+            return None;
+        }
+        let tool = is_tool_window(win::styles(hwnd).1);
+        let click = shared.last_shell_click.load(Ordering::Acquire);
+        let since = event_time.wrapping_sub(click);
+        if !tool && click != 0 && since <= shared.rules.timing.intent_ms {
+            self.released.insert(raw);
+            return Some(Event::Released { hwnd: raw, exe: info.exe.clone(), since_click_ms: since });
+        }
+        let kind = if tool { WindowKind::Popup } else { WindowKind::Window };
+        let rec = capture(hwnd, pid, &info.exe, kind);
+        hide(hwnd);
+        let latency_ms = win::tick32().wrapping_sub(event_time);
+        Some(Event::FastHidden { rec, latency_ms })
+    }
+}
+
+fn meeting_popup(shared: &Shared, hwnd: HWND, app: &str, info: &ProcInfo, event_time: u32) -> Option<Event> {
+    let rules = shared.rules.meeting_apps.iter().find(|a| a.id == app)?;
+    if rules.popups.is_empty() {
+        return None;
+    }
+    let class = win::class_name(hwnd);
+    if !rules.popups.iter().any(|r| matches_popup(r, hwnd, &class)) {
+        return None;
+    }
+    let rec = capture(hwnd, win::window_pid(hwnd), &info.exe, WindowKind::Popup);
+    hide(hwnd);
+    Some(Event::FastHidden { rec, latency_ms: win::tick32().wrapping_sub(event_time) })
+}
