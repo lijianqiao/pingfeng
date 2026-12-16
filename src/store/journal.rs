@@ -32,6 +32,8 @@ pub enum WindowKind {
     Window,
     /// 消息弹窗、托盘预览：只藏不恢复（过时的弹窗再弹出来反而奇怪）
     Popup,
+    /// Windows 系统通知横幅：只藏不恢复，不写恢复日志；下一条通知来时系统自己会再显示它
+    Toast,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

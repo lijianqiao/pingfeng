@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 use crate::store::journal::{Placement, WindowKind, WindowRecord};
-use crate::store::rules::{Corner, PopupRule};
+use crate::store::rules::{PopupRule, Rect, Rules};
 use crate::win::{self, process::Classifier};
 
 /// 工具窗：托盘悬停预览、新消息弹窗的特征（系统设计「守护」）。这类窗口只藏不恢复、不放行。
@@ -113,8 +113,9 @@ pub fn show_as_is(rec: &WindowRecord) -> RestoreResult {
     if win::visible(hwnd) { RestoreResult::Restored } else { RestoreResult::StillHidden }
 }
 
-/// 枚举所有要藏的顶层窗口，按 z 序从上到下：可见、没被 DWM 隐藏、尺寸不为 0、属于受保护程序。
-pub fn collect_targets(classifier: &mut Classifier) -> Vec<(HWND, u32, String)> {
+/// 枚举所有要藏的顶层窗口，按 z 序从上到下：可见、没被 DWM 隐藏、尺寸不为 0，
+/// 属于受保护程序，或者是正在显示的系统通知横幅。
+pub fn collect_targets(classifier: &mut Classifier, rules: &Rules) -> Vec<(HWND, u32, String, WindowKind)> {
     let mut all: Vec<HWND> = Vec::new();
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
         let v = unsafe { &mut *(lp.0 as *mut Vec<HWND>) };
@@ -137,9 +138,55 @@ pub fn collect_targets(classifier: &mut Classifier) -> Vec<(HWND, u32, String)> 
         .into_iter()
         .zip(pids)
         .zip(infos)
-        .filter(|(_, info)| info.is_target())
-        .map(|((h, pid), info)| (h, pid, info.exe.clone()))
+        .filter_map(|((h, pid), info)| {
+            let kind = if info.is_target() {
+                if is_tool_window(win::styles(h).1) { WindowKind::Popup } else { WindowKind::Window }
+            } else if is_system_toast(rules, h, &info.exe) {
+                WindowKind::Toast
+            } else {
+                return None;
+            };
+            Some((h, pid, info.exe.clone(), kind))
+        })
         .collect()
+}
+
+fn rect_of(hwnd: HWND) -> Rect {
+    let r = win::rect(hwnd);
+    (r.left, r.top, r.right, r.bottom)
+}
+
+/// 窗口所在屏幕的工作区（去掉任务栏）。
+fn work_area(hwnd: HWND) -> Option<Rect> {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return None;
+        }
+    }
+    let w = mi.rcWork;
+    Some((w.left, w.top, w.right, w.bottom))
+}
+
+/// Windows 系统通知横幅（系统设计「守护 · 系统通知横幅」）：系统进程 + 类名 + 置顶 + 右下角 + 尺寸上限。
+/// 可见即可，不要求已去掉云隐：横幅从云隐里出来之前藏掉更早。
+pub fn is_system_toast(rules: &Rules, hwnd: HWND, exe: &str) -> bool {
+    if rules.system_toasts.is_empty() || !rules.system_toasts.iter().any(|r| r.matches_exe(exe)) {
+        return false;
+    }
+    if !win::visible(hwnd) {
+        return false;
+    }
+    let class = win::class_name(hwnd);
+    let mut rules = rules.toast_rules_for(exe, &class).peekable();
+    if rules.peek().is_none() {
+        return false;
+    }
+    let Some(work) = work_area(hwnd) else { return false };
+    let r = rect_of(hwnd);
+    let topmost = win::styles(hwnd).1 & WS_EX_TOPMOST.0 != 0;
+    rules.any(|rule| rule.fits(r, work, topmost))
 }
 
 /// 会议软件自己的消息通知：类名、无标题、小尺寸、在所在屏幕的指定角落、置顶或工具窗。
@@ -150,24 +197,14 @@ pub fn matches_popup(rule: &PopupRule, hwnd: HWND, class: &str) -> bool {
     if rule.title_empty && !win::title(hwnd).is_empty() {
         return false;
     }
-    let r = win::rect(hwnd);
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let r = rect_of(hwnd);
+    let (w, h) = (r.2 - r.0, r.3 - r.1);
     if w <= 0 || h <= 0 || w > rule.max_width || h > rule.max_height {
         return false;
     }
     if rule.require_topmost_or_tool && !is_tool(win::styles(hwnd).1) {
         return false;
     }
-    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let work = unsafe {
-        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if GetMonitorInfoW(mon, &mut mi).as_bool() { mi.rcWork } else { return false }
-    };
-    let cx = (work.left + work.right) / 2;
-    let cy = (work.top + work.bottom) / 2;
-    match rule.corner {
-        Corner::Any => true,
-        Corner::BottomRight => r.left >= cx && r.top >= cy,
-        Corner::TopRight => r.left >= cx && r.bottom <= cy,
-    }
+    let Some(work) = work_area(hwnd) else { return false };
+    rule.corner.contains(r, work)
 }

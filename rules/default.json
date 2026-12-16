@@ -34,6 +34,16 @@
     { "id": "wechat", "name": "微信", "exe": ["Weixin.exe", "WeChat.exe"], "enabled": true },
     { "id": "qq", "name": "QQ", "exe": ["QQ.exe"], "enabled": true }
   ],
+  "systemToasts": [
+    {
+      "exe": ["ShellExperienceHost.exe"],
+      "class": "Windows.UI.Core.CoreWindow",
+      "maxWidth": 800,
+      "maxHeight": 600,
+      "corner": "bottomRight",
+      "requireTopmost": true
+    }
+  ],
   "neverMute": ["Feishu.exe", "Lark.exe", "wemeetapp.exe", "WeMeet.exe", "DingTalk.exe", "ms-teams.exe", "Teams.exe", "Zoom.exe"],
   "shellClasses": ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland"]
 }

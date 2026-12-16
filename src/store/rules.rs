@@ -15,6 +15,9 @@ pub struct Rules {
     pub meeting_apps: Vec<MeetingApp>,
     #[serde(default)]
     pub protected_apps: Vec<ProtectedApp>,
+    /// Windows 系统通知横幅（QQ 等走系统通知的程序）。横幅由系统进程画，分不出来源，保护期间全部藏
+    #[serde(default)]
+    pub system_toasts: Vec<ToastRule>,
     #[serde(default)]
     pub never_mute: Vec<String>,
     #[serde(default)]
@@ -79,6 +82,56 @@ pub enum Corner {
     Any,
     BottomRight,
     TopRight,
+}
+
+/// (left, top, right, bottom)，屏幕坐标。
+pub type Rect = (i32, i32, i32, i32);
+
+impl Corner {
+    /// 窗口是否在所在屏幕工作区的这个角落（按工作区中线分四块，以窗口左上角判断）。
+    pub fn contains(self, win: Rect, work: Rect) -> bool {
+        let cx = (work.0 + work.2) / 2;
+        let cy = (work.1 + work.3) / 2;
+        match self {
+            Corner::Any => true,
+            Corner::BottomRight => win.0 >= cx && win.1 >= cy,
+            Corner::TopRight => win.0 >= cx && win.3 <= cy,
+        }
+    }
+}
+
+/// 系统通知横幅的识别规则（系统设计「守护 · 系统通知横幅」）。不认标题：标题随系统语言变。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToastRule {
+    /// 画横幅的系统进程（只看进程自己，不沿父进程找）
+    pub exe: Vec<String>,
+    pub class: String,
+    pub max_width: i32,
+    pub max_height: i32,
+    #[serde(default)]
+    pub corner: Corner,
+    #[serde(default)]
+    pub require_topmost: bool,
+}
+
+impl ToastRule {
+    pub fn matches_exe(&self, exe: &str) -> bool {
+        self.exe.iter().any(|e| e.eq_ignore_ascii_case(exe))
+    }
+
+    /// 位置和尺寸是否像横幅。横幅刚去掉云隐时高度（第一次出现时连宽度）还是 0，也算命中，
+    /// 这样能在它长高之前就藏掉。
+    pub fn fits(&self, win: Rect, work: Rect, topmost: bool) -> bool {
+        let (w, h) = (win.2 - win.0, win.3 - win.1);
+        if w < 0 || h < 0 || w > self.max_width || h > self.max_height {
+            return false;
+        }
+        if self.require_topmost && !topmost {
+            return false;
+        }
+        self.corner.contains(win, work)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +203,11 @@ impl Rules {
     pub fn is_shell_class(&self, class: &str) -> bool {
         self.shell_classes.iter().any(|c| class_matches(c, class))
     }
+
+    /// 这个进程、这个类名可能是系统通知横幅的规则（位置尺寸另判）。
+    pub fn toast_rules_for<'a>(&'a self, exe: &'a str, class: &'a str) -> impl Iterator<Item = &'a ToastRule> + 'a {
+        self.system_toasts.iter().filter(move |r| r.matches_exe(exe) && class_matches(&r.class, class))
+    }
 }
 
 #[cfg(test)]
@@ -164,6 +222,31 @@ mod tests {
         assert!(r.is_never_mute("Lark.exe"));
         assert!(!r.is_never_mute("Weixin.exe"));
         assert!(r.is_shell_class("Shell_TrayWnd"));
+        assert_eq!(r.toast_rules_for("shellexperiencehost.exe", "Windows.UI.Core.CoreWindow").count(), 1);
+        assert_eq!(r.toast_rules_for("Weixin.exe", "Windows.UI.Core.CoreWindow").count(), 0);
+        assert_eq!(r.toast_rules_for("ShellExperienceHost.exe", "IME").count(), 0);
+    }
+
+    /// 用 toast_probe 实测的数据：2560×1600 屏幕，任务栏 72 高，工作区 (0,0,2560,1528)。
+    #[test]
+    fn toast_geometry() {
+        let r = Rules::builtin();
+        let rule = &r.system_toasts[0];
+        let work = (0, 0, 2560, 1528);
+        // 第一次出现：刚去掉云隐，0×0 贴在右下角
+        assert!(rule.fits((2560, 1528, 2560, 1528), work, true));
+        // 之后每次：宽 594、高 0，从底边往上长
+        assert!(rule.fits((1966, 1528, 2560, 1528), work, true));
+        // 完整横幅 594×248
+        assert!(rule.fits((1966, 1280, 2560, 1528), work, true));
+        // 不置顶的不算
+        assert!(!rule.fits((1966, 1280, 2560, 1528), work, false));
+        // 进程启动时那个 1×1 停在左上角的窗口不算
+        assert!(!rule.fits((0, 0, 1, 1), work, true));
+        // 整列的通知中心面板太高，不算
+        assert!(!rule.fits((2160, 100, 2560, 1528), work, true));
+        // 第二块屏幕上的横幅按那块屏幕的工作区判断
+        assert!(rule.fits((4526, 1280, 5120, 1528), (2560, 0, 5120, 1528), true));
     }
 
     #[test]

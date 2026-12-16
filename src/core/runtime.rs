@@ -4,7 +4,7 @@
 //! - 开始保护：先让音频线程静音（并行），打开快路径，再批量「写恢复日志 → 隐藏」现有窗口。
 //! - 快路径隐藏了窗口：补记恢复日志，记进待恢复列表。
 //! - 结束保护：先关快路径，再让音频线程取消静音，然后按隐藏的逆序恢复窗口；
-//!   共享中放行过的窗口不挪位置，只显示出来。弹窗、托盘预览只藏不恢复。
+//!   共享中放行过的窗口不挪位置，只显示出来。弹窗、托盘预览、系统通知横幅只藏不恢复。
 //! - 窗口和声音都恢复完，清空恢复日志。
 //!
 //! 定时器（预警超时、共享结束缓冲、暂停到期）靠 recv_timeout 到点喂 Tick。
@@ -28,6 +28,7 @@ use crate::win::{self, process::Classifier};
 struct Stats {
     windows: usize,
     popups: usize,
+    toasts: usize,
     released: usize,
     rehidden: usize,
 }
@@ -153,6 +154,7 @@ impl Runtime {
                 self.stats.windows += 1;
             }
             WindowKind::Popup => self.stats.popups += 1,
+            WindowKind::Toast => self.stats.toasts += 1,
         }
     }
 
@@ -179,8 +181,7 @@ impl Runtime {
         self.shared.guard_active.store(true, Ordering::Release);
 
         self.classifier.clear();
-        for (hwnd, pid, exe) in window::collect_targets(&mut self.classifier) {
-            let kind = if window::is_tool_window(win::styles(hwnd).1) { WindowKind::Popup } else { WindowKind::Window };
+        for (hwnd, pid, exe, kind) in window::collect_targets(&mut self.classifier, &self.shared.rules) {
             let rec = window::capture(hwnd, pid, &exe, kind);
             // 先写恢复日志，再隐藏；写不进去就不碰这个窗口
             if kind == WindowKind::Window && !self.append(&Entry::Window(rec.clone())) {
@@ -193,7 +194,7 @@ impl Runtime {
         tracing::info!(
             "开始保护（{}）：隐藏 {} 个窗口，用时 {} ms",
             if silent { "共享" } else { "手动" },
-            self.stats.windows + self.stats.popups,
+            self.stats.windows + self.stats.popups + self.stats.toasts,
             t0.elapsed().as_millis()
         );
     }
@@ -221,10 +222,11 @@ impl Runtime {
         }
         let s = &self.stats;
         tracing::info!(
-            "结束保护：恢复 {ok} 个窗口（已关闭 {gone}，仍不可见 {still}），用时 {} ms；本轮共藏窗口 {} 次、弹窗 {} 个，放行 {} 次，重新隐藏 {} 次",
+            "结束保护：恢复 {ok} 个窗口（已关闭 {gone}，仍不可见 {still}），用时 {} ms；本轮共藏窗口 {} 次、弹窗 {} 个、系统通知横幅 {} 次，放行 {} 次，重新隐藏 {} 次",
             t0.elapsed().as_millis(),
             s.windows,
             s.popups,
+            s.toasts,
             s.released,
             s.rehidden
         );

@@ -5,6 +5,8 @@
 //! - 你刚点了任务栏/托盘（1 秒内），随后出现的普通窗口放行；托盘预览、弹窗（置顶/工具窗）一律藏。
 //! - 放行的窗口一最小化，立即重新隐藏；被关掉（隐藏或销毁）就不再恢复它。
 //! - 会议软件自己的消息通知按 popups 规则藏。
+//! - Windows 系统通知横幅（QQ 等）按 systemToasts 规则藏：一显示或一去掉云隐就藏，不放行、不恢复。
+//!   横幅分不出是哪个程序的通知，保护期间全部藏（系统设计「守护 · 系统通知横幅」）。
 //!
 //! 这里不写盘、不打日志，结果作为 Event 交给 core。
 
@@ -13,10 +15,11 @@ use std::sync::atomic::Ordering;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART,
 };
 
-use super::window::{capture, hide, is_tool_window, matches_popup};
+use super::window::{capture, hide, is_system_toast, is_tool_window, matches_popup};
 use crate::core::{Event, Shared};
 use crate::store::journal::WindowKind;
 use crate::win::{self, process::ProcInfo};
@@ -60,6 +63,12 @@ impl FastGuard {
         }
 
         let info = info?;
+        let appear = event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_UNCLOAKED;
+        if appear && is_system_toast(&shared.rules, hwnd, &info.exe) {
+            let rec = capture(hwnd, win::window_pid(hwnd), &info.exe, WindowKind::Toast);
+            hide(hwnd);
+            return Some(Event::FastHidden { rec, latency_ms: win::tick32().wrapping_sub(event_time) });
+        }
         if info.is_target() {
             return self.on_target(shared, event, hwnd, raw, info, event_time);
         }
@@ -89,7 +98,8 @@ impl FastGuard {
             hide(hwnd);
             return Some(Event::Rehidden { rec, closed: false });
         }
-        if event != EVENT_OBJECT_SHOW && event != EVENT_SYSTEM_MINIMIZEEND {
+        // 去掉云隐也算露头：比如窗口原本在别的虚拟桌面上，切过来就出现了
+        if event != EVENT_OBJECT_SHOW && event != EVENT_OBJECT_UNCLOAKED && event != EVENT_SYSTEM_MINIMIZEEND {
             return None;
         }
         if self.released.contains(&raw) || !win::visible(hwnd) {
