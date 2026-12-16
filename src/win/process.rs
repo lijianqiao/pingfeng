@@ -131,14 +131,49 @@ impl ProcInfo {
     }
 }
 
-/// 不算「安装文件夹」的大文件夹（小写、不带结尾的 \）：Program Files、Windows、用户目录。盘符根目录另判。
+/// 不算「安装文件夹」的大文件夹（小写、不带结尾的 \）：Program Files、Windows、用户目录，
+/// 以及下载、桌面、文档这类「什么都往里放」的文件夹（含被重定向到 OneDrive 的）。盘符根目录另判。
 fn banned_dirs() -> Vec<String> {
-    ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemRoot", "USERPROFILE", "ProgramData"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .map(|v| norm(&v))
-        .filter(|v| !v.is_empty())
+    let mut v: Vec<String> =
+        ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemRoot", "USERPROFILE", "ProgramData", "OneDrive"]
+            .iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .map(|v| norm(&v))
+            .filter(|v| !v.is_empty())
+            .collect();
+    v.extend(known_folders());
+    v
+}
+
+/// 下载、桌面、文档、音乐、图片、视频的实际位置（可能被重定向）。
+fn known_folders() -> Vec<String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos,
+        KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    };
+    let ids =
+        [FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos];
+    ids.iter()
+        .filter_map(|id| unsafe {
+            let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s.map(|s| norm(&s))
+        })
+        .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// 屏风自己的 exe 名（小写）：屏风和它的看门狗永远不算任何程序，不藏、不静音（打磨方案 A3）。
+fn self_exe() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+            .unwrap_or_else(|| "pingfeng.exe".into())
+    })
 }
 
 /// 小写、去掉结尾的 \。
@@ -146,14 +181,17 @@ fn norm(p: &str) -> String {
     p.trim().trim_end_matches(['\\', '/']).to_lowercase()
 }
 
-/// 这个文件夹能不能当「安装文件夹」：不是盘符根目录，不是大文件夹本身，也不在 Windows 文件夹里面。
+/// 这个文件夹能不能当「安装文件夹」：不是盘符根目录，不是大文件夹本身，不在 Windows 文件夹里面，
+/// 也不是用户目录下的一级文件夹（下载、桌面这类，打磨方案 A4）。
 fn install_dir_ok(dir: &str, banned: &[String]) -> bool {
     let d = norm(dir);
     if d.len() <= 2 || !d.contains('\\') {
         return false;
     }
     let windows = std::env::var("SystemRoot").map(|v| norm(&v)).unwrap_or_else(|_| r"c:\windows".into());
-    !banned.contains(&d) && d != windows && !d.starts_with(&format!("{windows}\\"))
+    let user = std::env::var("USERPROFILE").map(|v| norm(&v)).unwrap_or_default();
+    let under_user_root = !user.is_empty() && d.rsplit_once('\\').is_some_and(|(parent, _)| parent == user);
+    !banned.contains(&d) && d != windows && !d.starts_with(&format!("{windows}\\")) && !under_user_root
 }
 
 /// 一次进程快照对应的「整套一起藏」上下文：各程序的安装文件夹，加上按需查的进程路径。
@@ -283,6 +321,11 @@ impl Classifier {
 fn classify(rules: &Rules, pid: u32, table: &HashMap<u32, (u32, String)>, fam: &mut Family<'_>) -> ProcInfo {
     let own = table.get(&pid).map(|(_, e)| e.clone()).unwrap_or_default();
     let mut info = ProcInfo { exe: own.clone(), ..Default::default() };
+    // 屏风自己（含看门狗）：不管放在哪个文件夹、被谁启动，都不算任何程序
+    if pid == std::process::id() || own.to_lowercase() == self_exe() {
+        info.never_mute = true;
+        return info;
+    }
     let mut cur = pid;
     for _ in 0..5 {
         let Some((parent, exe)) = table.get(&cur) else { break };
@@ -456,5 +499,26 @@ mod tests {
         assert_eq!(c(400), Some("custom:tool.exe".to_string()));
         assert_eq!(c(401), None, "盘符根目录不算安装文件夹");
         assert_eq!(c(500), None);
+    }
+
+    /// 用户目录下的一级文件夹（下载、桌面等）不算安装文件夹，再往下一层可以。
+    #[test]
+    fn user_root_children_are_not_install_dirs() {
+        let Ok(user) = std::env::var("USERPROFILE") else { return };
+        assert!(!install_dir_ok(&format!(r"{user}\Downloads"), &[]));
+        assert!(!install_dir_ok(&format!(r"{user}\Desktop"), &[]));
+        assert!(install_dir_ok(&format!(r"{user}\Games\Foo"), &[]));
+        assert!(!install_dir_ok(&user, &banned_dirs()));
+    }
+
+    /// 屏风自己永远不算任何程序。
+    #[test]
+    fn self_is_never_a_target() {
+        let rules = Rules::builtin();
+        let me = std::process::id();
+        let t: HashMap<u32, (u32, String)> = [(me, (1, "QQ.exe".to_string()))].into_iter().collect();
+        let none = |_: u32| None;
+        let info = classify(&rules, me, &t, &mut Family::new(&rules, &t, &none));
+        assert!(info.protected.is_none() && info.never_mute);
     }
 }
