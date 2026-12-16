@@ -50,6 +50,9 @@ pub struct MeetingApp {
     pub id: String,
     pub name: String,
     pub exe: Vec<String>,
+    /// 它的子进程里，哪些 exe 也算它（见 owns）
+    #[serde(default)]
+    pub child_exe: Vec<String>,
     /// 会议进程「创建」这些类名的窗口 = 开始抓屏（预警）
     #[serde(default)]
     pub warn_classes: Vec<String>,
@@ -140,12 +143,34 @@ pub struct ProtectedApp {
     pub id: String,
     pub name: String,
     pub exe: Vec<String>,
+    /// 它的子进程里，哪些 exe 也算它（微信的小程序、文章窗口在 WeChatAppEx.exe 里）。
+    /// 没列出的子进程不算：在聊天软件里点链接打开的浏览器、命令行，父进程也是它。
+    #[serde(default)]
+    pub child_exe: Vec<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn listed(list: &[String], exe: &str) -> bool {
+    list.iter().any(|e| e.eq_ignore_ascii_case(exe))
+}
+
+impl ProtectedApp {
+    /// 往上找父进程找到了这个程序时，exe 为 `exe` 的子孙进程算不算它：只认同名进程和 childExe 里列出的。
+    pub fn owns(&self, exe: &str) -> bool {
+        listed(&self.exe, exe) || listed(&self.child_exe, exe)
+    }
+}
+
+impl MeetingApp {
+    /// 同 ProtectedApp::owns。
+    pub fn owns(&self, exe: &str) -> bool {
+        listed(&self.exe, exe) || listed(&self.child_exe, exe)
+    }
 }
 
 /// 类名匹配：规则以 `*` 结尾按前缀，以 `*` 开头按后缀，否则全等。都不区分大小写。

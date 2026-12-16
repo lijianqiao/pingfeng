@@ -1,5 +1,7 @@
 //! 进程识别：pid → exe 名，以及它（或往上 4 层父进程）是不是会议软件 / 受保护程序。
-//! 微信、浏览器、飞书都是多进程，窗口和声音常在子进程里，所以要沿父进程往上找。
+//! 微信、飞书都是多进程，窗口和声音常在子进程里，所以要沿父进程往上找。
+//! 但找到了也只认同名进程和规则 childExe 里列出的子进程：在 QQ 里点链接打开的 Chrome，
+//! 父进程也是 QQ，不能把它当成 QQ 藏掉、静音（系统设计「守护 · 目标识别」）。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -91,21 +93,71 @@ impl Classifier {
 }
 
 fn classify(rules: &Rules, pid: u32, table: &HashMap<u32, (u32, String)>) -> ProcInfo {
-    let mut info = ProcInfo { exe: table.get(&pid).map(|(_, e)| e.clone()).unwrap_or_default(), ..Default::default() };
+    let own = table.get(&pid).map(|(_, e)| e.clone()).unwrap_or_default();
+    let mut info = ProcInfo { exe: own.clone(), ..Default::default() };
     let mut cur = pid;
     for _ in 0..5 {
         let Some((parent, exe)) = table.get(&cur) else { break };
         if info.protected.is_none() {
-            info.protected = rules.protected_app_of(exe).map(|a| a.id.clone());
+            info.protected = rules.protected_app_of(exe).filter(|a| a.owns(&own)).map(|a| a.id.clone());
         }
         if info.meeting.is_none() {
-            info.meeting = rules.meeting_app_of(exe).map(|a| a.id.clone());
+            info.meeting = rules.meeting_app_of(exe).filter(|a| a.owns(&own)).map(|a| a.id.clone());
         }
-        info.never_mute |= rules.is_never_mute(exe);
         if *parent == 0 || *parent == cur {
             break;
         }
         cur = *parent;
     }
+    info.never_mute = rules.is_never_mute(&own) || info.meeting.is_some();
     info
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 进程关系照实机抄的：QQ 里点链接打开了 Chrome，Chrome 又开了子进程。
+    fn table() -> HashMap<u32, (u32, String)> {
+        [
+            (100, (1, "explorer.exe")),
+            (3824, (100, "QQ.exe")),
+            (3900, (3824, "QQ.exe")),
+            (3901, (3824, "QQEX.exe")),
+            (40356, (3824, "chrome.exe")),
+            (1468, (40356, "chrome.exe")),
+            (3902, (3824, "cmd.exe")),
+            (29164, (100, "Weixin.exe")),
+            (29200, (29164, "WeChatAppEx.exe")),
+            (29201, (29200, "WeChatAppEx.exe")),
+            (500, (100, "Feishu.exe")),
+            (501, (500, "Feishu.exe")),
+            (502, (500, "msedge.exe")),
+        ]
+        .into_iter()
+        .map(|(pid, (ppid, exe))| (pid, (ppid, exe.to_string())))
+        .collect()
+    }
+
+    #[test]
+    fn children_only_when_listed() {
+        let rules = Rules::builtin();
+        let t = table();
+        let c = |pid| classify(&rules, pid, &t);
+        assert_eq!(c(3824).protected.as_deref(), Some("qq"));
+        assert_eq!(c(3900).protected.as_deref(), Some("qq"));
+        assert_eq!(c(3901).protected.as_deref(), Some("qq"));
+        // 从 QQ 打开的浏览器和命令行不算 QQ
+        assert!(c(40356).protected.is_none());
+        assert!(c(1468).protected.is_none());
+        assert!(c(3902).protected.is_none());
+        assert!(!c(1468).never_mute);
+        // 微信小程序进程（含它自己的子进程）算微信
+        assert_eq!(c(29201).protected.as_deref(), Some("wechat"));
+        // 飞书子进程算飞书、不静音；从飞书打开的浏览器两样都不算
+        assert_eq!(c(501).meeting.as_deref(), Some("feishu"));
+        assert!(c(501).never_mute);
+        assert!(c(502).meeting.is_none());
+        assert!(!c(502).never_mute);
+    }
 }
