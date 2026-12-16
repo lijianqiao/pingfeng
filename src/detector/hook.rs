@@ -16,7 +16,8 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW,
-    MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_USER,
+    KillTimer, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, SetTimer, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_TIMER, WM_USER,
 };
 
 use super::share::ShareDetector;
@@ -106,6 +107,20 @@ fn handle(st: &mut HookState, hwnd: HWND, event: u32, event_time: u32) {
     }
 }
 
+/// 共享边框活性检查的间隔
+const LIVENESS_MS: u32 = 2_000;
+
+fn check_alive() {
+    STATE.with(|cell| {
+        let Ok(mut b) = cell.try_borrow_mut() else { return };
+        let Some(st) = b.as_mut() else { return };
+        let rules = st.rules.clone();
+        for input in st.share.check_alive(&rules) {
+            let _ = st.tx.send(Event::Input(input));
+        }
+    });
+}
+
 /// 起钩子线程，返回线程句柄和线程 id（退出时投 WM_QUIT）。
 pub fn spawn(shared: Arc<Shared>, tx: Sender<Event>) -> std::io::Result<(JoinHandle<()>, u32)> {
     let (id_tx, id_rx) = std::sync::mpsc::channel();
@@ -159,10 +174,17 @@ pub fn spawn(shared: Arc<Shared>, tx: Sender<Event>) -> std::io::Result<(JoinHan
         } else {
             tracing::info!("窗口事件钩子已安装");
         }
+        // 共享边框活性检查：线程定时器，每 2 秒一次
+        let timer = unsafe { SetTimer(None, 0, LIVENESS_MS, None) };
         unsafe {
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if msg.message == WM_TIMER && msg.hwnd.0.is_null() {
+                    check_alive();
+                    continue;
+                }
                 DispatchMessageW(&msg);
             }
+            let _ = KillTimer(None, timer);
             for h in hooks {
                 if !h.0.is_null() {
                     let _ = UnhookWinEvent(h);

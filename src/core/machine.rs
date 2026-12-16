@@ -65,6 +65,9 @@ pub enum Input {
     SetDisabledMeetings(BTreeSet<String>),
     /// 定时器到点（预警超时、共享结束缓冲）
     Tick,
+    /// 逃生口：共享中正在保护时 3 秒内连按 3 次老板键，或看门狗的应急热键。
+    /// 不管现在什么状态，丢掉共享、预警、缓冲和已清场，立即结束保护（系统设计「可靠性与边界情况 · 逃生口」）
+    ForceRelease,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,6 +266,13 @@ impl Machine {
             }
             Input::SetDisabledMeetings(set) => self.disabled = set,
             Input::Tick => {}
+            Input::ForceRelease => {
+                self.sharing.clear();
+                self.warn_until = None;
+                self.end_grace_until = None;
+                self.manual = false;
+                self.end_session(now, &mut out);
+            }
         }
         // 清掉过期的定时器
         if self.warn_until.is_some_and(|t| now >= t) {
@@ -315,6 +325,22 @@ mod tests {
     fn protects(out: &[Output]) -> bool {
         out.iter().any(|x| matches!(x, Output::Protect { .. }))
     }
+    #[test]
+    fn force_release_ends_everything() {
+        let mut s = m();
+        s.handle(start(), 0);
+        assert!(s.clear_locked(10));
+        let o = s.handle(Input::ToggleClear, 10);
+        assert!(!o.iter().any(|x| matches!(x, Output::Release { .. })), "共享保护中老板键无效");
+        let o = s.handle(Input::ForceRelease, 20);
+        assert!(o.iter().any(|x| matches!(x, Output::Release { .. })));
+        assert!(o.iter().any(|x| matches!(x, Output::SessionEnd { .. })));
+        assert!(!s.protecting() && !s.sharing());
+        assert_eq!(s.mode(), Mode::Idle);
+        // 之后边框的结束事件对不上任何共享，忽略
+        assert!(s.handle(end(), 30).is_empty());
+    }
+
     const AUTO: Output = Output::Release { focus: false };
     const BY_KEY: Output = Output::Release { focus: true };
 

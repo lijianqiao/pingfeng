@@ -108,7 +108,13 @@ pub struct Runtime {
     hung: Vec<WindowRecord>,
     /// 下一次重试未响应窗口的时刻（now_ms）
     hung_next: Option<u64>,
+    /// 共享保护中按老板键的时刻（逃生口：3 秒内连按 3 次强制恢复）
+    locked_presses: Vec<u64>,
 }
+
+/// 逃生口：多少毫秒内连按几次老板键
+const ESCAPE_WINDOW_MS: u64 = 3_000;
+const ESCAPE_PRESSES: usize = 3;
 
 /// 多久重试一次恢复未响应的窗口
 const HUNG_RETRY_MS: u64 = 2_000;
@@ -162,6 +168,7 @@ impl Runtime {
             tray_next: None,
             hung: Vec::new(),
             hung_next: None,
+            locked_presses: Vec::new(),
         })
     }
 
@@ -342,7 +349,17 @@ impl Runtime {
         if self.machine.clear_locked(now) {
             // 只写日志，屏幕上什么都不显示（静默原则）
             match input {
-                Input::ToggleClear => tracing::info!("共享中已在保护，清场 / 恢复不起作用"),
+                Input::ToggleClear => {
+                    self.locked_presses.retain(|&t| now.saturating_sub(t) < ESCAPE_WINDOW_MS);
+                    self.locked_presses.push(now);
+                    if self.locked_presses.len() >= ESCAPE_PRESSES {
+                        self.locked_presses.clear();
+                        tracing::warn!("共享保护中 3 秒内连按 3 次老板键：强制结束保护（逃生口）");
+                        self.feed(Input::ForceRelease);
+                        return;
+                    }
+                    tracing::info!("共享中已在保护，清场 / 恢复不起作用（3 秒内连按 3 次可强制恢复）");
+                }
                 Input::SetGameMode(true) => tracing::info!("共享中已在保护，不能打开游戏模式"),
                 _ => {}
             }

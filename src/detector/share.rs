@@ -22,8 +22,8 @@ use crate::win::{self, process::Classifier, process::ProcInfo};
 
 #[derive(Default)]
 pub struct ShareDetector {
-    /// 正在显示的共享边框 hwnd -> 会议软件 id
-    borders: HashMap<u64, String>,
+    /// 正在显示的共享边框 hwnd -> (会议软件 id, 进程 pid)
+    borders: HashMap<u64, (String, u32)>,
 }
 
 impl ShareDetector {
@@ -42,12 +42,8 @@ impl ShareDetector {
     ) -> Option<Input> {
         let raw = win::raw_of(hwnd);
         if event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_DESTROY {
-            let app = self.borders.remove(&raw)?;
-            // 同一个会议软件还有别的边框（多屏）就还不算结束
-            if self.borders.values().any(|a| *a == app) {
-                return None;
-            }
-            return Some(Input::ShareEnd { app });
+            let (app, _) = self.borders.remove(&raw)?;
+            return self.ended(app);
         }
         let app_id = info?.meeting.as_ref()?;
         let app = rules.meeting_apps.iter().find(|a| &a.id == app_id)?;
@@ -56,8 +52,8 @@ impl ShareDetector {
         if (event == start_event || event == EVENT_OBJECT_SHOW) && !app.start_classes.is_empty() {
             let class = win::class_name(hwnd);
             if app.start_classes.iter().any(|c| class_matches(c, &class)) {
-                let first = !self.borders.values().any(|a| *a == app.id);
-                self.borders.insert(raw, app.id.clone());
+                let first = !self.borders.values().any(|(a, _)| *a == app.id);
+                self.borders.insert(raw, (app.id.clone(), win::window_pid(hwnd)));
                 if first {
                     return Some(Input::ShareStart { app: app.id.clone() });
                 }
@@ -71,6 +67,43 @@ impl ShareDetector {
             }
         }
         None
+    }
+
+    /// 一个边框没了：同一个会议软件还有别的边框（多屏）就还不算结束。
+    fn ended(&self, app: String) -> Option<Input> {
+        if self.borders.values().any(|(a, _)| *a == app) {
+            return None;
+        }
+        Some(Input::ShareEnd { app })
+    }
+
+    /// 活性检查（钩子线程每 2 秒一次，打磨方案 A2）：会议软件崩溃或被强制结束时，可能收不到边框的
+    /// 隐藏 / 销毁事件，共享就永远不结束、老板键一直被锁。这里看边框窗口还在不在、还是不是原来的进程；
+    /// 按「显示」认的边框还要看它是否仍然可见。没了就补发「共享结束」。
+    pub fn check_alive(&mut self, rules: &Rules) -> Vec<Input> {
+        let dead: Vec<u64> = self
+            .borders
+            .iter()
+            .filter(|&(&raw, (app, pid))| {
+                let h = win::hwnd_of(raw);
+                if !win::is_window(h) || win::window_pid(h) != *pid {
+                    return true;
+                }
+                let by_show = rules.meeting_apps.iter().find(|a| &a.id == app).is_some_and(|a| !a.start_on_create);
+                by_show && !win::visible(h)
+            })
+            .map(|(&raw, _)| raw)
+            .collect();
+        let mut out = Vec::new();
+        for raw in dead {
+            if let Some((app, _)) = self.borders.remove(&raw)
+                && let Some(input) = self.ended(app)
+            {
+                tracing::warn!("共享边框 0x{raw:X} 已经不在了（会议软件可能崩溃或被结束），补发共享结束");
+                out.push(input);
+            }
+        }
+        out
     }
 
     /// 启动时已经在共享了（比如屏风是开会途中才打开的）：扫一遍现有窗口，补发「共享开始」。
