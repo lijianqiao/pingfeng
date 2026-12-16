@@ -19,6 +19,8 @@ pub struct Config {
     /// 开机启动（写 HKCU\...\Run）
     pub autostart: bool,
     pub features: Features,
+    /// 屏幕提示和战报出在哪块屏、停多久
+    pub popups: Popups,
     /// 会议软件开关，按规则里的 id；没写的算开
     pub meeting_apps: BTreeMap<String, bool>,
     /// 内置黑名单程序的开关，按规则里的 id；没写的用规则里的默认值
@@ -88,6 +90,33 @@ impl Default for Hotkeys {
     }
 }
 
+/// 屏幕提示（S4）和会后战报（S5）出在哪块屏、停多久。设置窗「概览」页「提示与战报」一组。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Popups {
+    pub monitor: PopupMonitor,
+    /// 屏幕提示停留秒数（界面给 2 / 3 / 5）
+    pub toast_seconds: u32,
+    /// 战报多少秒没操作自动关闭，0 = 不自动关闭（界面给 5 / 8 / 15 / 不自动关闭）
+    pub report_seconds: u32,
+}
+
+impl Default for Popups {
+    fn default() -> Self {
+        Popups { monitor: PopupMonitor::Cursor, toast_seconds: 3, report_seconds: 8 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PopupMonitor {
+    /// 鼠标所在的那块屏
+    #[default]
+    Cursor,
+    /// 主显示器
+    Primary,
+}
+
 pub const DEFAULT_KEYWORDS: [&str; 9] = ["招聘", "直聘", "猎聘", "简历", "面试", "淘宝", "京东", "拼多多", "工资"];
 
 impl Default for Config {
@@ -96,6 +125,7 @@ impl Default for Config {
             version: CONFIG_VERSION,
             autostart: true,
             features: Features::default(),
+            popups: Popups::default(),
             meeting_apps: BTreeMap::new(),
             blacklist: BTreeMap::new(),
             custom_apps: Vec::new(),
@@ -268,6 +298,11 @@ mod tests {
         assert!(c.features.mute_notifications);
         assert_eq!(c.hotkeys.toggle_clear, "Ctrl+Alt+H");
         assert_eq!(c.keywords.len(), 9);
+        assert_eq!(c.popups, Popups::default());
+        let c: Config = serde_json::from_str(r#"{"popups":{"monitor":"primary","reportSeconds":0}}"#).unwrap();
+        assert_eq!(c.popups.monitor, PopupMonitor::Primary);
+        assert_eq!(c.popups.report_seconds, 0);
+        assert_eq!(c.popups.toast_seconds, 3);
     }
 
     #[test]

@@ -7,10 +7,11 @@
 //!   共享中放行过的窗口不挪位置，只显示出来。弹窗、托盘预览、系统通知横幅只藏不恢复。
 //! - 窗口和声音都恢复完，清空恢复日志。
 //! - 界面改了配置：存盘，能立即生效的开关立即生效；状态变了把快照推给界面。
+//! - 非共享时的清场、恢复发 S4 屏幕提示；一次共享结束发战报（S5）。共享相关时一律不发（静默原则）。
 //!
 //! 定时器（预警超时、共享结束缓冲、暂停到期）靠 recv_timeout 到点喂 Tick。
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -20,10 +21,10 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use super::machine::{Input, Machine, Output};
-use super::{AudioCmd, Event, Shared, Snapshot, UiMsg, WM_CORE};
+use super::machine::{Input, Machine, Mode, Output};
+use super::{AudioCmd, BlockedApp, Event, Report, Shared, Snapshot, UiMsg, WM_CORE};
 use crate::guard::window::{self, RestoreResult};
-use crate::store::config::Config;
+use crate::store::config::{Config, Hotkey};
 use crate::store::journal::{Entry, Journal, KEEP_DONE, WindowKind, WindowRecord};
 use crate::win::{self, process::Classifier};
 
@@ -51,6 +52,37 @@ struct Stats {
     toasts: usize,
     released: usize,
     rehidden: usize,
+    /// 本轮藏过的窗口（去重，提示里的「N 窗口」）
+    window_set: HashSet<u64>,
+}
+
+/// 一次共享期间的累计（战报用）。共享开始时带上已经藏着的窗口和已静音的程序。
+#[derive(Default)]
+struct SessionAcc {
+    windows: HashSet<u64>,
+    blocked: u32,
+    apps: Vec<BlockedApp>,
+    muted: BTreeSet<String>,
+}
+
+impl SessionAcc {
+    fn add_app(&mut self, app: BlockedApp) {
+        self.apps.retain(|a| *a != app);
+        self.apps.push(app);
+        if self.apps.len() > 4 {
+            self.apps.remove(0);
+        }
+    }
+}
+
+/// 「2 窗口 · 6 图标 · 2 静音」，为 0 的项不写。
+fn summary(windows: usize, icons: usize, muted: usize) -> String {
+    [(windows, "窗口"), (icons, "图标"), (muted, "静音")]
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, w)| format!("{n} {w}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 pub struct Runtime {
@@ -70,6 +102,14 @@ pub struct Runtime {
     config_path: PathBuf,
     ui: UiLink,
     last_snapshot: Option<Snapshot>,
+    /// 本轮静音的程序（音频线程报上来的）
+    round_muted: Vec<String>,
+    /// 正在进行的共享的累计
+    session: Option<SessionAcc>,
+    /// 手动清场了，等音频线程报回静音数再出「已清场」提示
+    pending_clear_toast: bool,
+    /// 共享结束了，接下来的结束保护要出「已恢复」提示
+    restore_toast: bool,
 }
 
 impl Runtime {
@@ -98,6 +138,10 @@ impl Runtime {
             config_path,
             ui,
             last_snapshot: None,
+            round_muted: Vec::new(),
+            session: None,
+            pending_clear_toast: false,
+            restore_toast: false,
         })
     }
 
@@ -151,6 +195,16 @@ impl Runtime {
                 self.audio_pending = false;
                 self.clear_journal_if_done();
             }
+            Event::AudioMuted { programs } => {
+                if let Some(acc) = self.session.as_mut() {
+                    acc.muted.extend(programs.iter().cloned());
+                }
+                self.round_muted = programs;
+                if std::mem::take(&mut self.pending_clear_toast) && self.machine.mode() == Mode::Manual {
+                    let text = summary(self.stats.window_set.len(), 0, self.round_muted.len());
+                    self.toast("已清场", text);
+                }
+            }
             Event::Config(c) => self.set_config(*c),
             Event::Quit => {}
         }
@@ -165,21 +219,85 @@ impl Runtime {
             // 只写日志，屏幕上什么都不显示（静默原则）
             tracing::info!("共享中已在保护，热键不起作用");
         }
+        let by_hotkey = input == Input::ToggleClear;
         for out in self.machine.handle(input, now) {
             match out {
-                Output::Protect { silent } => self.protect(silent),
-                Output::Release => self.release(),
-                Output::SessionStart { app } => tracing::info!("★ 共享开始：{app}"),
-                Output::SessionEnd { app, duration_ms, protected } => tracing::info!(
-                    "★ 共享结束：{app}，时长 {:.1} 秒{}",
-                    duration_ms as f64 / 1000.0,
-                    if protected { "" } else { "（全程未清场）" }
-                ),
+                Output::Protect { silent } => {
+                    self.restore_toast = false;
+                    self.protect(silent);
+                    // 非共享时的手动清场：等音频线程报回静音数再出提示
+                    self.pending_clear_toast = by_hotkey && !silent;
+                }
+                Output::Release => {
+                    let text = summary(self.stats.window_set.len(), 0, self.round_muted.len());
+                    self.release();
+                    if std::mem::take(&mut self.restore_toast) {
+                        self.toast("已恢复", text);
+                    } else if by_hotkey {
+                        self.toast("已恢复", "回到原位".into());
+                    }
+                }
+                Output::SessionStart { app } => {
+                    tracing::info!("★ 共享开始：{app}");
+                    self.restore_toast = false;
+                    let mut acc = SessionAcc::default();
+                    if self.machine.protecting() {
+                        acc.windows = self.stats.window_set.clone();
+                        acc.muted = self.round_muted.iter().cloned().collect();
+                    }
+                    self.session = Some(acc);
+                }
+                Output::SessionEnd { app, duration_ms, protected } => {
+                    tracing::info!(
+                        "★ 共享结束：{app}，时长 {:.1} 秒{}",
+                        duration_ms as f64 / 1000.0,
+                        if protected { "" } else { "（全程未清场）" }
+                    );
+                    self.end_session(duration_ms, protected);
+                }
                 Output::WarnTimedOut => tracing::info!("预警后没等到共享开始，撤销清场（记一次误触发）"),
                 Output::ModeChanged { from, to } => tracing::info!("状态：{} → {}", from.label(), to.label()),
             }
         }
         self.push_snapshot();
+    }
+
+    /// 一次共享结束：发战报；还在手动清场就提示怎么恢复，否则等接下来的结束保护出「已恢复」。
+    fn end_session(&mut self, duration_ms: u64, protected: bool) {
+        let acc = self.session.take().unwrap_or_default();
+        let t = win::local_date();
+        let report = Report {
+            month: t.0,
+            day: t.1,
+            duration_ms,
+            blocked: acc.blocked,
+            windows: if protected { acc.windows.len() as u32 } else { 0 },
+            icons: 0,
+            muted: if protected { acc.muted.len() as u32 } else { 0 },
+            apps: acc.apps,
+            leaked: 0,
+        };
+        tracing::info!(
+            "战报：拦下消息提示 {} 条，藏窗口 {} 个，静音 {} 个程序",
+            report.blocked,
+            report.windows,
+            report.muted
+        );
+        self.ui.send(UiMsg::Report { report, show: self.config.features.post_meeting_report });
+        if self.machine.mode() == Mode::Manual {
+            let key = Hotkey::parse(&self.config.hotkeys.toggle_clear).map(|k| k.format()).unwrap_or_default();
+            self.toast("手动清场中", format!("{} 恢复", key.replace('+', " ")));
+        } else if self.shared.guard_active() {
+            self.restore_toast = true;
+        }
+    }
+
+    /// 发 S4 屏幕提示。共享相关时不发（静默原则）。
+    fn toast(&self, title: &str, text: String) {
+        if matches!(self.machine.mode(), Mode::Warning | Mode::Sharing | Mode::Unguarded) {
+            return;
+        }
+        self.ui.send(UiMsg::Toast { title: title.into(), text });
     }
 
     /// 状态有变化才推给界面（Tick 很多，大多没变化）。
@@ -239,13 +357,32 @@ impl Runtime {
     fn remember(&mut self, rec: WindowRecord) {
         match rec.kind {
             WindowKind::Window => {
+                self.stats.window_set.insert(rec.hwnd);
+                if let Some(acc) = self.session.as_mut() {
+                    acc.windows.insert(rec.hwnd);
+                }
                 if !self.hidden.iter().any(|r| r.hwnd == rec.hwnd) {
                     self.hidden.push(rec);
                 }
                 self.stats.windows += 1;
             }
-            WindowKind::Popup => self.stats.popups += 1,
-            WindowKind::Toast => self.stats.toasts += 1,
+            WindowKind::Popup | WindowKind::Toast => {
+                if rec.kind == WindowKind::Popup {
+                    self.stats.popups += 1;
+                } else {
+                    self.stats.toasts += 1;
+                }
+                if let Some(acc) = self.session.as_mut() {
+                    acc.blocked += 1;
+                    let app = match rec.kind {
+                        WindowKind::Toast => Some(BlockedApp::SystemToast),
+                        _ => win::process::image_path(rec.pid).map(BlockedApp::Exe),
+                    };
+                    if let Some(app) = app {
+                        acc.add_app(app);
+                    }
+                }
+            }
         }
     }
 
@@ -265,6 +402,7 @@ impl Runtime {
     fn protect(&mut self, silent: bool) {
         let t0 = Instant::now();
         self.stats = Stats::default();
+        self.round_muted.clear();
         self.released.clear();
         // 静音和藏窗口同时进行，不互相等
         let _ = self.audio.send(AudioCmd::Mute);

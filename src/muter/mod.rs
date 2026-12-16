@@ -209,9 +209,28 @@ struct Muter {
     active: bool,
     watch: Watch,
     new_tx: Sender<NewSession>,
+    events: Sender<Event>,
+    /// 上次报给 core 的本轮静音程序数
+    reported: usize,
 }
 
 impl Muter {
+    /// 本轮静音了哪些程序（exe 名，去重）。
+    fn muted_programs(&self) -> Vec<String> {
+        let set: std::collections::BTreeSet<&String> =
+            self.round.touched.values().filter(|(prev, _)| !*prev).map(|(_, exe)| exe).collect();
+        set.into_iter().cloned().collect()
+    }
+
+    /// 把本轮静音的程序报给 core（提示和战报里的「N 静音」）。force：数目没变也报。
+    fn report_muted(&mut self, force: bool) {
+        let programs = self.muted_programs();
+        if force || programs.len() != self.reported {
+            self.reported = programs.len();
+            let _ = self.events.send(Event::AudioMuted { programs });
+        }
+    }
+
     fn mute_new(&mut self) {
         // 托盘「声音」关着：不静音新会话（已经静音的照常在结束时恢复）
         if !self.shared.mute_apps() {
@@ -232,6 +251,7 @@ impl Muter {
         }
         let info = self.classifier.get(n.session.pid);
         self.consider(&n.session, &info, Some(n.at));
+        self.report_muted(false);
     }
 
     /// 一个会话该不该静音、静音它。from_notify：新会话通知送来的时刻（日志里记从通知到静音用了多久）。
@@ -309,7 +329,7 @@ impl Muter {
         n
     }
 
-    fn run(&mut self, rx: Receiver<AudioCmd>, new_rx: Receiver<NewSession>, tx: Sender<Event>) {
+    fn run(&mut self, rx: Receiver<AudioCmd>, new_rx: Receiver<NewSession>) {
         let rescan = Duration::from_millis(self.shared.rules.timing.audio_rescan_ms.max(100));
         // 不在保护时也挂着通知（新会话直接丢掉），开始保护时再按当时的设备重挂一次
         self.watch.refresh(&self.new_tx);
@@ -342,13 +362,19 @@ impl Muter {
                         self.watch.refresh(&self.new_tx);
                         self.mute_new();
                     }
+                    // 每次开始保护都回一次（core 等它出「已清场」提示）
+                    self.report_muted(true);
                 }
                 Some(Some(AudioCmd::Unmute)) => {
                     let unmuted = if self.active { self.unmute_all() } else { 0 };
                     self.active = false;
-                    let _ = tx.send(Event::AudioRestored { unmuted });
+                    self.reported = 0;
+                    let _ = self.events.send(Event::AudioRestored { unmuted });
                 }
-                None => self.mute_new(),
+                None => {
+                    self.mute_new();
+                    self.report_muted(false);
+                }
                 Some(Some(AudioCmd::Quit)) | Some(None) => {
                     if self.active {
                         self.unmute_all();
@@ -377,7 +403,9 @@ pub fn spawn(
                         let _ = tx.send(Event::AudioRestored { unmuted: 0 });
                     }
                     AudioCmd::Quit => break,
-                    AudioCmd::Mute => {}
+                    AudioCmd::Mute => {
+                        let _ = tx.send(Event::AudioMuted { programs: Vec::new() });
+                    }
                 }
             }
             return;
@@ -394,8 +422,10 @@ pub fn spawn(
             active: false,
             watch: Watch::default(),
             new_tx,
+            events: tx,
+            reported: 0,
         };
-        m.run(rx, new_rx, tx);
+        m.run(rx, new_rx);
         drop(m);
         unsafe { CoUninitialize() };
     })

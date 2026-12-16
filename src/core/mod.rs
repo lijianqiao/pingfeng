@@ -78,6 +78,8 @@ pub enum Event {
     Rehidden { rec: WindowRecord, closed: bool },
     /// 音频线程完成一轮恢复
     AudioRestored { unmuted: usize },
+    /// 本轮静音了哪些程序（开始保护后回一次，之后有变化再报）
+    AudioMuted { programs: Vec<String> },
     /// 界面改了配置（core 负责存盘、生效）
     Config(Box<Config>),
     /// 退出：恢复全部后结束
@@ -94,6 +96,11 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// 和共享有关（预警、共享中、未清场）：这时不能主动出任何界面
+    pub fn share_like(&self) -> bool {
+        matches!(self.mode, Mode::Warning | Mode::Sharing | Mode::Unguarded)
+    }
+
     /// 原型的托盘状态词。
     pub fn status_word(&self) -> &'static str {
         match self.mode {
@@ -110,10 +117,48 @@ impl Snapshot {
     }
 }
 
+/// 战报里的一个被拦程序（显示它的图标）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockedApp {
+    /// 程序 exe 的完整路径
+    Exe(String),
+    /// Windows 系统通知横幅（不知道是哪个程序发的）
+    SystemToast,
+}
+
+/// 一次共享的战报（S5）。
+#[derive(Debug, Clone, Default)]
+pub struct Report {
+    /// 共享结束时的本地日期
+    pub month: u16,
+    pub day: u16,
+    pub duration_ms: u64,
+    /// 拦下的消息提示数：消息弹窗 + 系统通知横幅
+    pub blocked: u32,
+    pub windows: u32,
+    pub icons: u32,
+    /// 静音了几个程序
+    pub muted: u32,
+    /// 被拦消息所属的程序，按最近一次出现排序，最近的在后，最多 4 个
+    pub apps: Vec<BlockedApp>,
+    /// 没藏住的窗口数（第 4 阶段做）
+    pub leaked: u32,
+}
+
 /// core 发给界面线程的消息。发完 PostMessage(WM_CORE) 叫醒界面。
 #[derive(Debug)]
 pub enum UiMsg {
     State(Snapshot),
+    /// S4 屏幕提示（core 只在非共享时发）
+    Toast {
+        title: String,
+        text: String,
+    },
+    /// 一次共享结束的战报。show：要不要 1.5 秒后自动弹出（会后战报开关）
+    Report {
+        report: Report,
+        show: bool,
+    },
 }
 
 /// 界面隐藏窗口收的「core 有消息」通知（WM_APP + 1）。
