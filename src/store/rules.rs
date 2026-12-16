@@ -67,6 +67,9 @@ pub struct MeetingApp {
     /// 会议进程「显示」这些类名的窗口 = 共享开始；它隐藏或销毁 = 共享结束
     #[serde(default)]
     pub start_classes: Vec<String>,
+    /// 共享开始看「创建」而不是「显示」（腾讯会议共享单个窗口时，共享窗口只创建不显示）
+    #[serde(default)]
+    pub start_on_create: bool,
     /// 会议软件自己的消息通知，保护期间也要藏
     #[serde(default)]
     pub popups: Vec<PopupRule>,
@@ -287,6 +290,9 @@ mod tests {
     fn builtin_rules_parse() {
         let r = Rules::builtin();
         assert!(r.meeting_app_of("feishu.exe").is_some());
+        let tm = r.meeting_app_of("WeMeetApp.exe").unwrap();
+        assert!(tm.start_on_create && tm.start_classes == ["ScreenShareTrackerWindow"]);
+        assert!(!r.meeting_app_of("Feishu.exe").unwrap().start_on_create);
         assert_eq!(r.protected_app_of("Weixin.exe").unwrap().id, "wechat");
         assert!(r.is_never_mute("Lark.exe"));
         assert!(!r.is_never_mute("Weixin.exe"));

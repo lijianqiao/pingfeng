@@ -24,7 +24,7 @@
         }
       ]
     },
-    { "id": "tencent_meeting", "name": "腾讯会议", "exe": ["wemeetapp.exe", "WeMeet.exe"], "warnClasses": [], "startClasses": [], "popups": [] },
+    { "id": "tencent_meeting", "name": "腾讯会议", "exe": ["wemeetapp.exe", "WeMeet.exe"], "warnClasses": [], "startClasses": ["ScreenShareTrackerWindow"], "startOnCreate": true, "popups": [] },
     { "id": "dingtalk", "name": "钉钉", "exe": ["DingTalk.exe"], "warnClasses": [], "startClasses": [], "popups": [] },
     { "id": "teams", "name": "Teams", "exe": ["ms-teams.exe", "Teams.exe"], "warnClasses": [], "startClasses": [], "popups": [] },
     { "id": "zoom", "name": "Zoom", "exe": ["Zoom.exe"], "warnClasses": [], "startClasses": [], "popups": [] }
