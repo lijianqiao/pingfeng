@@ -766,6 +766,7 @@ impl Runtime {
     }
 
     /// 快路径隐藏之后：补记恢复日志，记进待恢复列表。
+    /// 补记失败（磁盘满、文件被锁）时立即把窗口还回去：没记进日志的窗口崩溃后就找不回来了（打磨方案 B2）。
     fn after_fast_hide(&mut self, rec: WindowRecord) {
         if rec.kind == WindowKind::Window {
             if !self.machine.protecting() {
@@ -773,7 +774,11 @@ impl Runtime {
                 window::restore(&rec);
                 return;
             }
-            self.append(&Entry::Window(rec.clone()));
+            if !self.append(&Entry::Window(rec.clone())) {
+                tracing::error!("{}（0x{:X}）补记恢复日志失败，先把它还回去", rec.exe, rec.hwnd);
+                window::show_as_is(&rec);
+                return;
+            }
         }
         self.remember(rec);
     }
