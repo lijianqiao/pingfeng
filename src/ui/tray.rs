@@ -1,7 +1,7 @@
-//! S1 托盘图标：16×16（按系统 DPI 放大）的实心盾牌。平时薄荷绿 #12B886，暂停时灰 #ADB5BD；
+//! S1 托盘图标：16×16（按系统 DPI 放大）的三折屏风（形状见 app_icon.rs）。平时薄荷 + 墨绿，游戏模式时灰；
 //! 共享中不变色、不加角标（系统设计「界面层」）。
 //!
-//! 图标在内存里画：盾牌形状按 4×4 超采样算覆盖率做抗锯齿，不需要图标文件，也不依赖 Direct2D。
+//! 图标在内存里画（超采样抗锯齿），不需要图标文件，也不依赖 Direct2D。
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
@@ -14,70 +14,16 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon, HICON, ICONINFO, SM_CXSMICON};
 
-pub const BRAND: u32 = 0x12B886;
-pub const DISABLED: u32 = 0xADB5BD;
+use super::app_icon;
 
 /// 托盘图标的回调消息（WM_APP + 2）。
 pub const WM_TRAY: u32 = 0x8000 + 2;
 const TRAY_ID: u32 = 1;
 
-/// 盾牌形状，坐标归一化到 [0,1]：平顶圆角，两侧竖直，下半部收成尖。
-fn in_shield(x: f32, y: f32) -> bool {
-    const TOP: f32 = 0.06;
-    const MID: f32 = 0.52;
-    const BOTTOM: f32 = 0.96;
-    const HW: f32 = 0.38;
-    const R: f32 = 0.12;
-    if !(TOP..=BOTTOM).contains(&y) {
-        return false;
-    }
-    let dx = (x - 0.5).abs();
-    let hw = if y <= MID {
-        HW
-    } else {
-        let t = (y - MID) / (BOTTOM - MID);
-        HW * (t * std::f32::consts::FRAC_PI_2).cos().powf(0.85)
-    };
-    if dx > hw {
-        return false;
-    }
-    // 上面两个角做圆角
-    if y < TOP + R && dx > HW - R {
-        let (cx, cy) = (HW - R, TOP + R);
-        return (dx - cx).powi(2) + (y - cy).powi(2) <= R * R;
-    }
-    true
-}
-
-/// 画 size×size 的盾牌，返回 BGRA（不预乘），从上到下。
-fn shield_pixels(size: usize, rgb: u32) -> Vec<u8> {
-    const SS: usize = 4;
-    let (r, g, b) = (((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
-    let mut px = vec![0u8; size * size * 4];
-    for py in 0..size {
-        for pxi in 0..size {
-            let mut hit = 0;
-            for sy in 0..SS {
-                for sx in 0..SS {
-                    let x = (pxi as f32 + (sx as f32 + 0.5) / SS as f32) / size as f32;
-                    let y = (py as f32 + (sy as f32 + 0.5) / SS as f32) / size as f32;
-                    if in_shield(x, y) {
-                        hit += 1;
-                    }
-                }
-            }
-            let a = (hit * 255 / (SS * SS)) as u8;
-            let i = (py * size + pxi) * 4;
-            px[i..i + 4].copy_from_slice(&[b, g, r, a]);
-        }
-    }
-    px
-}
-
-/// 生成盾牌图标。失败返回 None（托盘就用不了自定义图标，但程序照常运行）。
-pub fn shield_icon(rgb: u32) -> Option<HICON> {
+/// 生成屏风图标（系统小图标尺寸）。失败返回 None（托盘就用不了自定义图标，但程序照常运行）。
+pub fn app_hicon(colors: &app_icon::Colors) -> Option<HICON> {
     let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) }.max(16) as usize;
-    let pixels = shield_pixels(size, rgb);
+    let pixels = app_icon::pixels(size, colors);
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -118,7 +64,7 @@ pub struct Tray {
 
 impl Tray {
     pub fn new(hwnd: HWND) -> Tray {
-        Tray { hwnd, normal: shield_icon(BRAND), grey: shield_icon(DISABLED), added: false }
+        Tray { hwnd, normal: app_hicon(&app_icon::NORMAL), grey: app_hicon(&app_icon::GREY), added: false }
     }
 
     fn data(&self, grey: bool, tip: &str) -> NOTIFYICONDATAW {
@@ -184,25 +130,5 @@ impl Drop for Tray {
                 let _ = DestroyIcon(i);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shield_shape_is_sane() {
-        // 中间实心，四角透明，底部尖
-        assert!(in_shield(0.5, 0.5));
-        assert!(!in_shield(0.02, 0.02));
-        assert!(!in_shield(0.98, 0.02));
-        assert!(!in_shield(0.1, 0.95));
-        assert!(in_shield(0.5, 0.93));
-        let px = shield_pixels(16, BRAND);
-        let alpha = |x: usize, y: usize| px[(y * 16 + x) * 4 + 3];
-        assert_eq!(alpha(8, 7), 255);
-        assert_eq!(alpha(0, 0), 0);
-        assert_eq!(&px[(7 * 16 + 8) * 4..(7 * 16 + 8) * 4 + 3], &[0x86, 0xB8, 0x12]);
     }
 }

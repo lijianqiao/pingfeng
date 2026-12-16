@@ -1,0 +1,3 @@
+// exe 图标（资源 1 号：资源管理器、开始菜单快捷方式、「应用和功能」都取它）。
+// pingfeng.ico 由 cargo run --example make_icon 生成，形状见 src/ui/app_icon.rs。
+1 ICON "pingfeng.ico"

@@ -8,6 +8,7 @@
 //! - 注销、关机（WM_ENDSESSION）与 --console 下 Ctrl+C：先让 core 恢复全部再退出。
 
 mod anim;
+pub mod app_icon;
 mod gfx;
 mod icons;
 mod layer;
@@ -39,8 +40,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, MSG, PostMessageW,
     PostQuitMessage, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SetTimer, TranslateMessage,
-    WINDOW_EX_STYLE, WM_CONTEXTMENU, WM_ENDSESSION, WM_HOTKEY, WM_QUERYENDSESSION, WM_QUIT, WM_TIMER, WM_USER,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WINDOW_EX_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_ENDSESSION, WM_HOTKEY, WM_QUERYENDSESSION, WM_QUIT, WM_TIMER,
+    WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{BOOL, w};
 
@@ -481,6 +482,12 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_QUERYENDSESSION => Some(LRESULT(1)),
+        // 安装包、卸载程序（pingfeng.exe --quit）或 taskkill 不带 /F 请求退出：和托盘「退出」一样，先恢复全部
+        WM_CLOSE => {
+            tracing::info!("收到退出请求");
+            unsafe { PostQuitMessage(0) };
+            Some(LRESULT(0))
+        }
         WM_ENDSESSION => {
             if wp.0 != 0 {
                 // 注销或关机：先把窗口和声音还回去，系统等我们返回才继续

@@ -28,7 +28,7 @@ pub struct Rules {
     /// 「整套一起藏」认「它启动的程序」时排除的命令行和系统程序（浏览器另外排除）
     #[serde(default)]
     pub family_exclude: Vec<String>,
-    /// 网页关键词（来自 config，不在规则文件里）
+    /// 标题关键词（来自 config，不在规则文件里），对所有程序的主窗口生效
     #[serde(skip)]
     pub keywords: Vec<String>,
 }

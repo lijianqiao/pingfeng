@@ -1,7 +1,7 @@
 //! S2 托盘弹窗：左键点托盘图标打开，再点一次、点外面或按 Esc 关闭。
 //!
 //! - 320 宽，贴在任务栏内侧、托盘图标上方，边缘自动收进工作区。
-//! - 头部：状态盾牌块 + 状态词 + 「屏风」+ 齿轮按钮（打开 S3）。
+//! - 头部：屏风标志状态块 + 状态词 + 「屏风」+ 齿轮按钮（打开 S3）。
 //! - 四块 64px 高快捷开关（共享 / 通知 / 声音 / 图标，开 = 薄荷绿实底，带颜色过渡）。
 //!   「共享」是共享屏幕时自动清场的总开关。
 //! - 主按钮：「立即清场」/「恢复窗口」+ 右侧老板键键标；共享中正在保护时、游戏模式下灰掉不可点。
@@ -252,7 +252,7 @@ fn paint(dc: &ID2D1DeviceContext, g: &Gfx, ctx: &PaintCtx<'_>) {
     gfx::shadow(dc, card, RADIUS, SHADOW_POPUP);
     gfx::fill_rrect(dc, card, RADIUS, gfx::rgba(theme::POPUP_GLASS, theme::GLASS_ALPHA));
 
-    // 头部：42×42 盾牌状态块 + 状态词 + 副标题 + 齿轮按钮
+    // 头部：42×42 屏风标志状态块 + 状态词 + 副标题 + 齿轮按钮
     let (tint, shield_color) = match snap.mode {
         Mode::Game => (theme::NEUTRAL_TINT, theme::DISABLED),
         Mode::Unguarded => (theme::DANGER_BG, theme::DANGER_FG),
@@ -260,7 +260,7 @@ fn paint(dc: &ID2D1DeviceContext, g: &Gfx, ctx: &PaintCtx<'_>) {
     };
     let ib = R::new(ox + 16.0, oy + 16.0, 42.0, 42.0);
     gfx::fill_rrect(dc, ib, 12.0, gfx::rgb(tint));
-    g.fill_icon(dc, &icons::SHIELD, (ib.x + 10.0, ib.y + 10.0), 22.0, shield_color);
+    g.fill_app_mark(dc, (ib.x + 10.0, ib.y + 10.0), 22.0, shield_color);
 
     if let (Ok(title), Ok(sub)) =
         (g.text(snap.status_word(), 15.0, theme::W_BOLD, 0.0), g.text("屏风", 12.0, theme::W_REGULAR, 0.0))

@@ -58,6 +58,10 @@ pub struct Features {
     pub pause_media: bool,
     /// 隐藏名单程序的托盘图标
     pub hide_tray_icons: bool,
+    /// 系统通知横幅只藏勾选的程序（false = 全部藏）
+    pub toast_only: bool,
+    /// 「只藏勾选的」时要藏的程序：横幅上显示的来源程序名
+    pub toast_apps: Vec<String>,
 }
 
 impl Default for Features {
@@ -68,6 +72,8 @@ impl Default for Features {
             mute_apps: true,
             pause_media: true,
             hide_tray_icons: true,
+            toast_only: false,
+            toast_apps: Vec::new(),
         }
     }
 }
@@ -232,7 +238,7 @@ impl Config {
         app.family.map(|def| self.family.get(&app.id).copied().unwrap_or(def))
     }
 
-    /// 把用户的选择套到规则上：内置程序的开关和整套一起藏、自己加的程序、网页关键词。
+    /// 把用户的选择套到规则上：内置程序的开关和整套一起藏、自己加的程序、标题关键词。
     /// 会议软件不能进名单。
     pub fn apply(&self, rules: &mut Rules) {
         for app in &mut rules.protected_apps {
@@ -365,6 +371,9 @@ mod tests {
         assert!(!c.triggers.middle_double && !c.triggers.away, "新触发方式默认都关");
         assert_eq!(c.triggers.away_ms(), 300_000);
         assert!(c.features.pause_media, "暂停播放默认开");
+        assert!(!c.features.toast_only && c.features.toast_apps.is_empty(), "系统通知横幅默认全部藏");
+        let c: Config = serde_json::from_str(r#"{"features":{"toastOnly":true,"toastApps":["QQ"]}}"#).unwrap();
+        assert!(c.features.toast_only && c.features.toast_apps == ["QQ"]);
         // 旧版本的战报、提示、暂停热键字段：读到就忽略，保存时去掉
         let old = r#"{"popups":{"monitor":"primary"},"features":{"postMeetingReport":false,"wholeScreenTip":true},"hotkeys":{"toggleClear":"Ctrl+Alt+J","pause":"Ctrl+Alt+P"}}"#;
         let c: Config = serde_json::from_str(old).unwrap();

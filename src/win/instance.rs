@@ -30,3 +30,35 @@ impl Drop for InstanceLock {
 
 // 句柄只在主线程持有和释放，跨线程移动是安全的
 unsafe impl Send for InstanceLock {}
+
+/// 让正在运行的屏风退出（安装包覆盖安装、卸载时用）：给它的隐藏主窗口发 WM_CLOSE，
+/// 它照托盘「退出」处理，先把藏着的窗口和声音还回去。等它退出，最多等 timeout_ms。
+/// 返回：没有在运行的 / 已退出 / 超时还没退出。
+pub fn quit_running(timeout_ms: u32) -> QuitResult {
+    use windows::Win32::Foundation::{LPARAM, WAIT_OBJECT_0, WPARAM};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
+    unsafe {
+        let Ok(hwnd) = FindWindowW(w!("PingfengMain"), None) else { return QuitResult::NotRunning };
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let proc = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok();
+        if PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
+            if let Some(p) = proc {
+                let _ = CloseHandle(p);
+            }
+            return QuitResult::Timeout;
+        }
+        let Some(p) = proc else { return QuitResult::Quit };
+        let r = WaitForSingleObject(p, timeout_ms);
+        let _ = CloseHandle(p);
+        if r == WAIT_OBJECT_0 { QuitResult::Quit } else { QuitResult::Timeout }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitResult {
+    NotRunning,
+    Quit,
+    Timeout,
+}

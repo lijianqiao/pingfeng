@@ -1,4 +1,4 @@
-//! S3 设置窗 5 个页面（概览、隐藏名单、网页关键词、触发方式、关于）的排版、绘制和点击区域计算。
+//! S3 设置窗 5 个页面（概览、隐藏名单、标题关键词、触发方式、关于）的排版、绘制和点击区域计算。
 //!
 //! 画一页只依赖 `&ID2D1RenderTarget` 和 `&Gfx`，真实窗口（ID2D1HwndRenderTarget）与
 //! 离屏预览（WIC + ID2D1DeviceContext）共用同一套函数。
@@ -37,6 +37,10 @@ pub enum HitTarget {
     Tab(Tab),
     // 概览页开关
     FeatNotif,
+    /// 系统通知横幅：false 全部藏 / true 只藏勾选的
+    ToastOnly(bool),
+    /// 「只藏勾选的」列表里勾 / 取消一个程序
+    ToastApp(String),
     FeatAudio,
     FeatMedia,
     FeatIcons,
@@ -53,7 +57,7 @@ pub enum HitTarget {
     AddApp,
     AddFromWindows,
     AddExe,
-    // 网页关键词
+    // 标题关键词
     HideAllBrowsers,
     RemoveKeyword(usize),
     StartKeywordInput,
@@ -78,7 +82,7 @@ pub struct FrameOut {
     pub animating: bool,
 }
 
-/// 网页关键词页的实时预览：最前面的浏览器窗口标题，和它现在会不会被藏。
+/// 标题关键词页的实时预览：最前面的窗口标题，和它现在会不会被藏。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KwPreview {
     pub title: String,
@@ -99,10 +103,12 @@ pub struct View<'a> {
     /// 隐藏名单页「＋ 添加程序」展开了两个选项
     pub add_open: bool,
     pub blacklist_err: Option<&'a str>,
-    /// 实时预览；None：现在没有打开的浏览器窗口
+    /// 实时预览；None：现在没有可看的窗口
     pub kw_preview: Option<&'a KwPreview>,
     /// 正以管理员身份运行、屏风藏不了的名单程序 id
     pub elevated: &'a [String],
+    /// 通知中心里现有通知的来源程序（「只藏勾选的」列表）
+    pub toast_senders: &'a [String],
     pub recording: bool,
     pub hotkey_err: Option<&'a str>,
     pub licenses_open: bool,
@@ -227,7 +233,7 @@ pub fn paint_window(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>) -> FrameO
     FrameOut { hits, kw_edit_rect, animating }
 }
 
-/// 状态对应的底色、盾牌色、文字色
+/// 状态对应的底色、屏风标志色、文字色
 fn status_colors(mode: Mode) -> (u32, u32, u32) {
     match mode {
         Mode::Game => (theme::NEUTRAL_TINT, theme::DISABLED, theme::TEXT3),
@@ -241,7 +247,7 @@ fn paint_sidebar(rt: &ID2D1RenderTarget, g: &Gfx, v: &View<'_>, hits: &mut Vec<(
     let (tint, shield_c, status_c) = status_colors(v.snap.mode);
     let ib = R::new(20.0, TITLE_H + 8.0, 40.0, 40.0);
     gfx::fill_rrect(rt, ib, 12.0, gfx::rgb(tint));
-    g.fill_icon(rt, &icons::SHIELD, (ib.x + 9.0, ib.y + 9.0), 22.0, shield_c);
+    g.fill_app_mark(rt, (ib.x + 9.0, ib.y + 9.0), 22.0, shield_c);
     if let (Ok(name), Ok(st)) =
         (g.text("屏风", 14.0, theme::W_BOLD, 0.0), g.text(v.snap.status_word(), 12.0, theme::W_REGULAR, 0.0))
     {
@@ -254,7 +260,7 @@ fn paint_sidebar(rt: &ID2D1RenderTarget, g: &Gfx, v: &View<'_>, hits: &mut Vec<(
     let tabs: [(Tab, &Icon, &str); 4] = [
         (Tab::Home, &icons::HOME, "概览"),
         (Tab::Blacklist, &icons::APP_WIN, "隐藏名单"),
-        (Tab::Keywords, &icons::KEYWORDS, "网页关键词"),
+        (Tab::Keywords, &icons::KEYWORDS, "标题关键词"),
         (Tab::Triggers, &icons::KEYBOARD, "触发方式"),
     ];
     let mut y = TITLE_H + 64.0;
@@ -369,15 +375,12 @@ fn paint_home(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut PageCtx
     let (x, mut y, w) = (p.x, p.y, p.w);
     y = draw_page_title(rt, g, x, y, "概览");
 
-    // 状态卡（薄荷浅底 + 大盾牌 + 状态词 + 一句说明）
+    // 状态卡（薄荷浅底 + 大屏风标志 + 状态词 + 一句说明）
     let card_h = 86.0;
     let (card_bg, shield_c, sub_c) = status_colors(v.snap.mode);
     let s_rect = R::new(x, y, w, card_h);
     gfx::fill_rrect(rt, s_rect, 12.0, gfx::rgb(card_bg));
-    g.fill_icon(rt, &icons::SHIELD, (s_rect.x + 18.0, s_rect.y + (card_h - 46.0) / 2.0), 46.0, shield_c);
-    if !matches!(v.snap.mode, Mode::Game | Mode::Unguarded) {
-        g.stroke_icon(rt, &icons::CHECK, (s_rect.x + 18.0, s_rect.y + (card_h - 46.0) / 2.0), 46.0, 0xFFFFFF, 2.4);
-    }
+    g.fill_app_mark(rt, (s_rect.x + 18.0, s_rect.y + (card_h - 46.0) / 2.0), 46.0, shield_c);
     let hk = hotkey_label(&v.config.hotkeys.toggle_clear);
     let sub = match v.snap.mode {
         Mode::Idle => format!("按 {hk} 清场"),
@@ -398,11 +401,16 @@ fn paint_home(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut PageCtx
 
     let f = &v.config.features;
     let row = |id, icon, label, sub, on| ToggleRow { icon: Some(icon), label, sub, on, id, disabled: false };
+    let r = R::new(x, y, w, LIST_ROW_H);
+    let notif = row("home:notif", &icons::BELL_OFF, "藏新消息", Some("弹窗、预览、系统通知横幅"), f.mute_notifications);
+    toggle_row(rt, g, v, p.animating, r, notif, &HitTarget::FeatNotif);
+    p.hits.push((r, HitTarget::FeatNotif));
+    y += LIST_ROW_H + 8.0;
+    if f.mute_notifications {
+        y = paint_toast_filter(rt, g, v, p, y);
+    }
+    let f = &v.config.features;
     let rows = [
-        (
-            row("home:notif", &icons::BELL_OFF, "藏新消息", Some("弹窗、预览、系统通知横幅"), f.mute_notifications),
-            HitTarget::FeatNotif,
-        ),
         (row("home:audio", &icons::MUTE, "静音名单程序", None, f.mute_apps), HitTarget::FeatAudio),
         (
             row("home:media", &icons::PAUSE, "暂停正在播放的音视频", Some("恢复时只让被暂停的继续播放"), f.pause_media),
@@ -457,6 +465,51 @@ fn paint_home(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut PageCtx
     y += LIST_ROW_H + 6.0;
     y = draw_note(rt, g, x, y, w, "老板键清场后把这个程序切到最前面；它没开着就不切，不会替你启动。");
     y
+}
+
+/// 「藏新消息」下面：系统通知横幅全部藏 / 只藏勾选的，后者列出程序名和勾选框。返回下一行的 y。
+fn paint_toast_filter(rt: &ID2D1RenderTarget, g: &Gfx, v: &View<'_>, p: &mut PageCtx<'_>, mut y: f32) -> f32 {
+    let (x, w) = (p.x + 24.0, p.w - 24.0);
+    let only = v.config.features.toast_only;
+    let targets = [HitTarget::ToastOnly(false), HitTarget::ToastOnly(true)];
+    let choice = Choice {
+        label: "系统通知横幅",
+        options: &["全部藏", "只藏勾选的"],
+        selected: usize::from(only),
+        targets: &targets,
+        enabled: true,
+    };
+    y = choice_row(rt, g, v, p, R::new(x, y, w, 52.0), choice);
+    if !only {
+        return y;
+    }
+    // 通知中心里现有的来源程序 + 已经勾选的
+    let mut names: Vec<&str> = v.toast_senders.iter().map(|s| s.as_str()).collect();
+    for a in &v.config.features.toast_apps {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(a)) {
+            names.push(a);
+        }
+    }
+    names.sort_by_key(|s| s.to_lowercase());
+    for name in names {
+        let r = R::new(x, y, w, 44.0);
+        let target = HitTarget::ToastApp(name.to_string());
+        let on = v.config.features.toast_apps.iter().any(|a| a.eq_ignore_ascii_case(name));
+        widgets::draw_list_row(rt, r, None, v.hover.as_ref() == Some(&target));
+        widgets::draw_checkbox(rt, g, R::new(r.x + 16.0, r.y + (r.h - 16.0) / 2.0, 16.0, 16.0), on, false);
+        if let Ok(t) = g.text_clipped(name, 14.0, theme::W_REGULAR, w - 64.0) {
+            gfx::draw_text(rt, &t, r.x + 44.0, r.y + (r.h - t.h) / 2.0, theme::TEXT1);
+        }
+        p.hits.push((r, target));
+        y += 44.0 + 6.0;
+    }
+    let note = if v.toast_senders.is_empty() && v.config.features.toast_apps.is_empty() {
+        "通知中心里还没有通知。收到通知后重新打开设置，这里会列出发通知的程序。"
+    } else {
+        "只藏勾选程序的横幅，其它程序的横幅照常弹出。列表来自通知中心里现有的通知。"
+    };
+    y = draw_note(rt, g, x, y, w, note);
+    y + 6.0
 }
 
 /// 隐藏名单一行右侧的「☐ 整套」勾选框，返回点击区域。
@@ -632,7 +685,7 @@ fn paint_blacklist(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut Pa
 
 fn paint_keywords(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut PageCtx<'_>) -> f32 {
     let (x, mut y, w) = (p.x, p.y, p.w);
-    y = draw_page_title(rt, g, x, y, "网页关键词");
+    y = draw_page_title(rt, g, x, y, "标题关键词");
 
     // 顶部开关：清场时藏起所有浏览器窗口
     let r = R::new(x, y, w, 64.0);
@@ -650,7 +703,7 @@ fn paint_keywords(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut Pag
 
     let hits = &mut *p.hits;
     let kw_edit_rect = &mut *p.kw_edit_rect;
-    y = draw_section(rt, g, x, y, "关键词（当前标签的标题里有就藏）");
+    y = draw_section(rt, g, x, y, "关键词（窗口标题里有就藏，浏览器看当前标签）");
 
     // 胶囊流式排版：先算所有胶囊和输入框的位置，再画白底卡片
     let pad = 14.0;
@@ -700,7 +753,7 @@ fn paint_keywords(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut Pag
     }
     y += box_h + 16.0;
 
-    // 实时预览：最前面的浏览器窗口标题 + 「隐藏」/「保留」
+    // 实时预览：最前面的窗口标题 + 「隐藏」/「保留」
     y = draw_section(rt, g, x, y, "实时预览");
     let prev_r = R::new(x, y, w, 52.0);
     widgets::draw_list_row(rt, prev_r, None, false);
@@ -723,7 +776,7 @@ fn paint_keywords(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut Pag
             }
         }
         None => {
-            if let Ok(t) = g.text("现在没有打开的浏览器窗口", 13.0, theme::W_REGULAR, 0.0) {
+            if let Ok(t) = g.text("现在没有打开的窗口", 13.0, theme::W_REGULAR, 0.0) {
                 gfx::draw_text(rt, &t, prev_r.x + 16.0, prev_r.y + (prev_r.h - t.h) / 2.0, theme::TEXT3);
             }
         }
@@ -924,8 +977,7 @@ fn paint_about(rt: &ID2D1RenderTarget, g: &Gfx, v: &View<'_>, p: &mut PageCtx<'_
     y += 14.0;
     let badge = R::new(cx - 36.0, y, 72.0, 72.0);
     gfx::fill_rrect(rt, badge, 20.0, gfx::rgb(theme::BRAND_TINT));
-    g.fill_icon(rt, &icons::SHIELD, (badge.x + 15.0, badge.y + 15.0), 42.0, theme::BRAND);
-    g.stroke_icon(rt, &icons::CHECK, (badge.x + 15.0, badge.y + 15.0), 42.0, 0xFFFFFF, 2.4);
+    g.fill_app_mark(rt, (badge.x + 15.0, badge.y + 15.0), 42.0, theme::BRAND);
     y += 72.0 + 10.0;
 
     if let Ok(t) = g.text("屏风", 26.0, theme::W_BOLD, 0.0) {

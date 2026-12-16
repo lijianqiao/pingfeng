@@ -37,6 +37,13 @@ pub struct Shared {
     pub middle_double: AtomicBool,
     /// 隐藏名单程序的托盘图标（托盘扫描线程读，关着就不扫）
     pub hide_tray: AtomicBool,
+    /// 系统通知横幅只藏勾选的程序（横幅来源线程读）
+    toast_only: AtomicBool,
+    /// 勾选的程序名（小写）
+    toast_apps: RwLock<Arc<Vec<String>>>,
+    /// 横幅来源线程刚放回的横幅窗口和放行截止时刻（tick32）：快路径看到就不再藏它
+    toast_pass_hwnd: AtomicU64,
+    toast_pass_until: AtomicU32,
     /// 规则快照（黑名单改动时由 core 替换；热路径靠 rules_gen 判断是否需要克隆新 Arc）
     rules: RwLock<Arc<Rules>>,
     /// 规则代次号：每次黑名单更新加一，钩子和音频线程据此刷新本地缓存
@@ -60,6 +67,10 @@ impl Shared {
             pause_media: AtomicBool::new(true),
             middle_double: AtomicBool::new(false),
             hide_tray: AtomicBool::new(true),
+            toast_only: AtomicBool::new(false),
+            toast_apps: RwLock::new(Arc::new(Vec::new())),
+            toast_pass_hwnd: AtomicU64::new(0),
+            toast_pass_until: AtomicU32::new(0),
             rules: RwLock::new(Arc::new(rules)),
             rules_gen: AtomicU64::new(0),
             shell_classes,
@@ -94,6 +105,33 @@ impl Shared {
         self.pause_media.store(c.features.pause_media, Ordering::Release);
         self.middle_double.store(c.triggers.middle_double, Ordering::Release);
         self.hide_tray.store(c.features.hide_tray_icons, Ordering::Release);
+        let apps: Vec<String> = c.features.toast_apps.iter().map(|s| s.trim().to_lowercase()).collect();
+        if let Ok(mut w) = self.toast_apps.write() {
+            *w = Arc::new(apps);
+        }
+        self.toast_only.store(c.features.toast_only, Ordering::Release);
+    }
+
+    pub fn toast_only(&self) -> bool {
+        self.toast_only.load(Ordering::Acquire)
+    }
+
+    /// 横幅来源是不是勾选的程序（不区分大小写）。
+    pub fn toast_app_selected(&self, sender: &str) -> bool {
+        let s = sender.trim().to_lowercase();
+        self.toast_apps.read().is_ok_and(|a| a.contains(&s))
+    }
+
+    /// 给刚放回的横幅窗口记放行标记，ms 毫秒内快路径不再藏它。
+    pub fn pass_toast(&self, hwnd: u64, ms: u32) {
+        self.toast_pass_until.store(crate::win::tick32().wrapping_add(ms), Ordering::Release);
+        self.toast_pass_hwnd.store(hwnd, Ordering::Release);
+    }
+
+    /// 快路径：这个横幅窗口现在有放行标记吗。
+    pub fn toast_passed(&self, hwnd: u64) -> bool {
+        self.toast_pass_hwnd.load(Ordering::Acquire) == hwnd
+            && (self.toast_pass_until.load(Ordering::Acquire).wrapping_sub(crate::win::tick32()) as i32) > 0
     }
 
     pub fn hide_tray(&self) -> bool {

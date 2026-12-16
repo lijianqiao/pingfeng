@@ -50,7 +50,7 @@ use windows::core::{BOOL, HSTRING, Interface, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use super::anim::lerp;
-use super::icons::{Icon, Part};
+use super::icons::{self, Icon, Part};
 use super::svg::{self, Seg};
 
 /// 视觉常量（原型包 04 / design-tokens.json）
@@ -99,6 +99,12 @@ pub fn rgba(hex: u32, a: f32) -> D2D1_COLOR_F {
         b: (hex & 0xFF) as f32 / 255.0,
         a,
     }
+}
+
+/// 把颜色按比例调暗（k < 1）。
+pub fn darken(hex: u32, k: f32) -> u32 {
+    let ch = |sh: u32| ((((hex >> sh) & 0xFF) as f32 * k).round() as u32).min(255) << sh;
+    ch(16) | ch(8) | ch(0)
 }
 
 pub fn rgb(hex: u32) -> D2D1_COLOR_F {
@@ -468,9 +474,23 @@ impl Gfx {
         self.icon_color(rt, icon, at, size, color, Some(width));
     }
 
-    /// 画实心图标（盾牌）
+    /// 画实心图标（屏风标志）
     pub fn fill_icon(&self, rt: &ID2D1RenderTarget, icon: &Icon, at: (f32, f32), size: f32, color: u32) {
         self.icon_color(rt, icon, at, size, rgb(color), None);
+    }
+
+    /// 屏风标志：左右两扇用 light，中间一扇用深一档的颜色；36 DIP 及以上加两道浅色横档。
+    pub fn fill_app_mark(&self, rt: &ID2D1RenderTarget, at: (f32, f32), size: f32, light: u32) {
+        let (dark, rail) = match light {
+            theme::BRAND => (theme::BRAND_INK, theme::BRAND_TINT),
+            theme::DISABLED => (0x868E96, 0xF1F3F5),
+            c => (darken(c, 0.68), 0xF8F9FA),
+        };
+        self.fill_icon(rt, &icons::SCREEN_SIDES, at, size, light);
+        self.fill_icon(rt, &icons::SCREEN_MID, at, size, dark);
+        if size >= 36.0 {
+            self.fill_icon(rt, &icons::SCREEN_RAILS, at, size, rail);
+        }
     }
 
     fn icon_color(

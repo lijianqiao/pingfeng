@@ -1,7 +1,7 @@
 //! S4 屏幕提示：鼠标所在屏右下角的小卡片，停 3 秒后淡出。只在「窗口找回」完成后出，共享中不出；
 //! 清场和恢复不出任何提示（静默原则）。
 //!
-//! 样子照原型：300 宽，玻璃底 rgba(252,253,254,.94)，圆角 12，浮层阴影；左边薄荷浅底的盾牌对勾，
+//! 样子照原型：300 宽，玻璃底 rgba(252,253,254,.94)，圆角 12，浮层阴影；左边薄荷浅底的屏风标志，
 //! 右边标题 14 粗体 + 副文 12。鼠标穿透，不抢焦点，防采集。共享开始时由 ui 关掉。
 
 use std::cell::RefCell;
@@ -13,7 +13,6 @@ use windows::core::{Result, w};
 
 use super::anim::{self, EASE, POP, Tween};
 use super::gfx::{self, Gfx, R, SHADOW_TOAST, Text, theme};
-use super::icons;
 use super::layer::{self, Layer};
 use crate::win;
 
@@ -87,11 +86,10 @@ pub(super) fn layout(g: &Gfx, title: &str, text: &str) -> Result<Card> {
 pub(super) fn paint(dc: &ID2D1DeviceContext, g: &Gfx, c: &Card, card: R) {
     gfx::shadow(dc, card, RADIUS, SHADOW_TOAST);
     gfx::fill_rrect(dc, card, RADIUS, gfx::rgba(theme::GLASS, theme::GLASS_ALPHA));
-    // 薄荷浅底的盾牌对勾
+    // 薄荷浅底的屏风标志
     let ib = R::new(card.x + 16.0, card.y + (c.h - 36.0) / 2.0, 36.0, 36.0);
     gfx::fill_rrect(dc, ib, 10.0, gfx::rgb(theme::BRAND_TINT));
-    g.fill_icon(dc, &icons::SHIELD, (ib.x + 8.0, ib.y + 8.0), 20.0, theme::BRAND);
-    g.stroke_icon(dc, &icons::CHECK, (ib.x + 8.0, ib.y + 8.0), 20.0, 0xFFFFFF, 2.2);
+    g.fill_app_mark(dc, (ib.x + 8.0, ib.y + 8.0), 20.0, theme::BRAND);
     let text_h = c.title.h + c.text.as_ref().map_or(0.0, |t| 2.0 + t.h);
     let tx = ib.right() + 12.0;
     let ty = card.y + (c.h - text_h) / 2.0;

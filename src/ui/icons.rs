@@ -1,4 +1,4 @@
-//! 图标：照原型的 SVG 抄过来，24×24 视框。线性图标 2px 描边、圆角端点；盾牌实心。
+//! 图标：照原型的 SVG 抄过来，24×24 视框。线性图标 2px 描边、圆角端点；屏风标志实心。
 
 pub enum Part {
     Path(&'static str),
@@ -22,10 +22,11 @@ macro_rules! icon {
 
 use Part::{Circle, Path, Rect};
 
-// 实心盾牌（S1–S4、S6）
-icon!(SHIELD, Path("M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z"));
-// 盾牌上的白色对勾（S3 概览/关于、S6）
-icon!(CHECK, Path("m8.5 12 2.5 2.5 4.5-5"));
+// 屏风标志（和 exe、托盘图标同一个形状，见 app_icon.rs，64 格按 0.375 缩到 24 格）：
+// 左右两扇、中间一扇、两扇上沿的横档，分开填色（Gfx::fill_app_mark）
+icon!(SCREEN_SIDES, Path("M3 3 9 4.5V19.5L3 21Z"), Path("M15 3 21 4.5V19.5L15 21Z"));
+icon!(SCREEN_MID, Path("M9 4.5 15 3V21L9 19.5Z"));
+icon!(SCREEN_RAILS, Rect(4.125, 6.375, 3.75, 0.95, 0.0), Rect(16.125, 6.375, 3.75, 0.95, 0.0));
 // S3「添加程序」：从打开的窗口里选 / 选择 exe 文件
 icon!(WINDOW, Rect(3.0, 4.0, 18.0, 16.0, 2.0), Path("M3 9h18"));
 icon!(FILE, Path("M6 3h9l4 4v14H6z"), Path("M14 3v5h5"));
@@ -86,8 +87,9 @@ icon!(TRAY, Path("M3 15h18v5H3z"), Path("m8 10 4-4 4 4"));
 /// 单测用：所有 path，保证都能解析
 #[cfg(test)]
 pub const ALL_PATHS: &[&str] = &[
-    "M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z",
-    "m8.5 12 2.5 2.5 4.5-5",
+    "M3 3 9 4.5V19.5L3 21Z",
+    "M15 3 21 4.5V19.5L15 21Z",
+    "M9 4.5 15 3V21L9 19.5Z",
     "M3 9h18",
     "M6 3h9l4 4v14H6z",
     "M14 3v5h5",
@@ -133,8 +135,9 @@ mod tests {
     #[test]
     fn all_paths_listed() {
         let all = [
-            &SHIELD,
-            &CHECK,
+            &SCREEN_SIDES,
+            &SCREEN_MID,
+            &SCREEN_RAILS,
             &WINDOW,
             &FILE,
             &MUTE,

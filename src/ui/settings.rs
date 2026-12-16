@@ -4,7 +4,7 @@
 //! - 创建后立刻设防采集（WDA_EXCLUDEFROMCAPTURE），Win11 开系统圆角和局部云母（标题栏+左侧栏），
 //!   右侧内容区纯色，确保关键词页嵌入的 Win32 EDIT 子控件文字清晰且原生支持中文输入法。
 //! - 收到 WM_DPICHANGED 按建议矩形挪动并重建 DPI 相关资源（RenderTarget 尺寸、EDIT 字体）。
-//! - 网页关键词页开着时每秒刷新一次实时预览（最前面的浏览器窗口标题）。
+//! - 标题关键词页开着时每秒刷新一次实时预览（最前面的窗口标题）。
 //! - 共享开始那一刻由 ui 自动关掉（静默原则）；关闭后立刻释放 D2D 资源（gfx::trim）。
 
 use std::cell::RefCell;
@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, Result, w};
 
-use super::gfx::{self, Gfx, R, theme};
+use super::gfx::{self, Gfx, R};
 use super::layer;
 use super::picker::{self, Purpose};
 use super::settings_pages::{self, HitTarget, KwPreview, SIDEBAR_W, TITLE_H, Tab, View, WIN_H, WIN_W};
@@ -54,11 +54,13 @@ use crate::win::{self, app_info};
 
 const CLASS: PCWSTR = w!("PingfengSettings");
 const TIMER_ANIM: usize = 1;
-/// 网页关键词页的实时预览，每秒刷新
+/// 标题关键词页的实时预览，每秒刷新
 const TIMER_PREVIEW: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_KW_COMMIT: u32 = WM_APP + 20;
 const WM_KW_CANCEL: u32 = WM_APP + 21;
+/// 查通知中心的线程查完了：LPARAM 是 Box<Vec<String>>（来源程序名）
+const WM_TOAST_SENDERS: u32 = WM_APP + 22;
 
 const RELEASE_URL: &str = "https://github.com/lijianqiao/pingfeng/releases";
 const ISSUES_URL: &str = "https://github.com/lijianqiao/pingfeng/issues";
@@ -95,6 +97,8 @@ struct State {
     recording: bool,
     hotkey_err: Option<String>,
     licenses_open: bool,
+    /// 通知中心里现有通知的来源程序（概览页「只藏勾选的」列表用）
+    toast_senders: Vec<String>,
 }
 
 impl Drop for State {
@@ -138,6 +142,7 @@ pub fn open(snap: Snapshot, config: Config, base_rules: Rules) {
         Ok(st) => {
             let hwnd = st.hwnd;
             STATE.with(|s| *s.borrow_mut() = Some(st));
+            spawn_toast_senders(hwnd);
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
@@ -226,9 +231,9 @@ pub(super) fn load_app_icons(
     out
 }
 
-/// 实时预览：z 序最上面的浏览器主窗口的标题，和老板键清场时会不会藏它。None：没有打开的浏览器窗口。
+/// 实时预览：z 序最上面的主窗口（不含屏风自己、系统外壳、会议软件和名单程序）的标题，和老板键清场时会不会藏它。None：没有。
 /// 标题只显示在设置窗里，不存、不写日志。
-/// 刷新当前页上随外面变化的内容（网页关键词页的实时预览、隐藏名单页的管理员提示），变了返回 true。
+/// 刷新当前页上随外面变化的内容（标题关键词页的实时预览、隐藏名单页的管理员提示），变了返回 true。
 fn refresh_live(st: &mut State) -> bool {
     match st.tab {
         Tab::Keywords => {
@@ -252,15 +257,20 @@ fn refresh_live(st: &mut State) -> bool {
 pub(super) fn kw_preview(rules: &Rules, config: &Config) -> Option<KwPreview> {
     let table = crate::win::process::process_table();
     window::top_windows().into_iter().find_map(|h| {
-        if !win::visible(h) || win::cloaked(h) || !window::is_browser_main(h) {
+        if !win::visible(h) || win::cloaked(h) || !window::is_titled_main(h) {
             return None;
         }
-        let (_, exe) = table.get(&win::window_pid(h))?;
-        if !rules.is_browser(exe) {
+        let pid = win::window_pid(h);
+        if pid == std::process::id() || rules.is_shell_class(&win::class_name(h)) {
+            return None;
+        }
+        let (_, exe) = table.get(&pid)?;
+        if rules.meeting_app_of(exe).is_some() || rules.protected_app_of(exe).is_some() {
             return None;
         }
         let title = win::title(h);
-        let hide = config.hide_all_browsers || rules::title_matches(&config.keywords, &title);
+        let hide =
+            (config.hide_all_browsers && rules.is_browser(exe)) || rules::title_matches(&config.keywords, &title);
         Some(KwPreview { title, hide })
     })
 }
@@ -325,7 +335,7 @@ fn build(snap: Snapshot, config: Config, base_rules: Rules) -> Result<State> {
         )?;
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
         let mica = layer::apply_window_chrome(hwnd, Some(mica_margins(dpi)));
-        let icon = tray::shield_icon(theme::BRAND);
+        let icon = tray::app_hicon(&super::app_icon::NORMAL);
         if let Some(ic) = icon {
             let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(ic.0 as isize)));
             let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(ic.0 as isize)));
@@ -412,7 +422,23 @@ fn build(snap: Snapshot, config: Config, base_rules: Rules) -> Result<State> {
         recording: false,
         hotkey_err: None,
         licenses_open: false,
+        toast_senders: Vec::new(),
     })
+}
+
+/// 在单独线程里查通知中心（约 1 秒），查完投回设置窗。
+fn spawn_toast_senders(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    let _ = std::thread::Builder::new().name("toast-senders".into()).spawn(move || {
+        let v = crate::guard::toast_check::recent_senders();
+        let p = Box::into_raw(Box::new(v));
+        unsafe {
+            if PostMessageW(Some(HWND(raw as *mut _)), WM_TOAST_SENDERS, WPARAM(0), LPARAM(p as isize)).is_err() {
+                // 设置窗已经关了：自己收回
+                drop(Box::from_raw(p));
+            }
+        }
+    });
 }
 
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -500,6 +526,7 @@ fn render(st: &mut State) -> (Option<R>, bool) {
         blacklist_err: st.blacklist_err.as_deref(),
         kw_preview: st.kw_preview.as_ref(),
         elevated: &st.elevated,
+        toast_senders: &st.toast_senders,
         recording: st.recording,
         hotkey_err: st.hotkey_err.as_deref(),
         licenses_open: st.licenses_open,
@@ -546,7 +573,7 @@ enum Action {
     SuspendHotkeys,
     ResumeHotkeys,
     ApplyHotkey(String),
-    /// 切到 / 离开网页关键词页：开关预览定时器
+    /// 切到 / 离开标题关键词页：开关预览定时器
     Preview(bool),
     OpenUrl(&'static str),
     CommitConfig(Config),
@@ -565,6 +592,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if msg == WM_TOAST_SENDERS {
+        // SAFETY: spawn_toast_senders 用 Box::into_raw 投来，每条消息只收一次
+        let v = *unsafe { Box::from_raw(lp.0 as *mut Vec<String>) };
+        STATE.with(|s| {
+            if let Ok(mut b) = s.try_borrow_mut()
+                && let Some(st) = b.as_mut()
+            {
+                st.toast_senders = v;
+            }
+        });
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        return Some(LRESULT(0));
+    }
     let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
     // 读 EDIT 文本会向子控件发同步消息 WM_GETTEXT，先在借用外读出来
     let committed_kw = if msg == WM_KW_COMMIT {
@@ -860,6 +902,22 @@ fn on_click(st: &mut State, target: HitTarget, actions: &mut Vec<Action>) {
         }
         HitTarget::FeatNotif => {
             st.config.features.mute_notifications = !st.config.features.mute_notifications;
+            commit(st, actions);
+        }
+        HitTarget::ToastOnly(only) => {
+            if st.config.features.toast_only != only {
+                st.config.features.toast_only = only;
+                commit(st, actions);
+            }
+        }
+        HitTarget::ToastApp(name) => {
+            let apps = &mut st.config.features.toast_apps;
+            match apps.iter().position(|a| a.eq_ignore_ascii_case(&name)) {
+                Some(i) => {
+                    apps.remove(i);
+                }
+                None => apps.push(name),
+            }
             commit(st, actions);
         }
         HitTarget::FeatAudio => {

@@ -68,6 +68,8 @@ struct Stats {
 
 pub struct Runtime {
     shared: Arc<Shared>,
+    /// 横幅来源线程：「只藏勾选的程序」时把藏掉的系统通知横幅交给它
+    toast: Sender<u64>,
     machine: Machine,
     journal: Journal,
     classifier: Classifier,
@@ -124,7 +126,10 @@ impl Runtime {
         let rules = shared.rules();
         let mut machine = Machine::new(rules.timing.clone());
         machine.handle(Input::SetDisabledMeetings(config.disabled_meetings(&rules)), win::now_ms());
+        // 横幅来源线程：core 退出丢掉发送端后它自己结束
+        let (toast, _) = crate::guard::toast_check::spawn(shared.clone())?;
         Ok(Runtime {
+            toast,
             machine,
             journal: Journal::open(journal_path)?,
             classifier: Classifier::new(rules),
@@ -378,8 +383,9 @@ impl Runtime {
         let disabled = c.disabled_meetings(&self.base_rules);
         let t = &c.triggers;
         tracing::info!(
-            "配置已更新：通知 {}，声音 {}，暂停播放 {}，桌面图标 {}，托盘图标 {}；双击中键 {}，离开电脑 {}（{} 分钟），共享自动清场 {}，不自动清场的会议软件 {:?}",
+            "配置已更新：通知 {}（系统通知横幅{}），声音 {}，暂停播放 {}，桌面图标 {}，托盘图标 {}；双击中键 {}，离开电脑 {}（{} 分钟），共享自动清场 {}，不自动清场的会议软件 {:?}",
             on_off(c.features.mute_notifications),
+            if c.features.toast_only { format!("只藏 {:?}", c.features.toast_apps) } else { "全部藏".to_string() },
             on_off(c.features.mute_apps),
             on_off(c.features.pause_media),
             on_off(c.features.hide_desktop_icons),
@@ -432,7 +438,7 @@ impl Runtime {
                 let info = self.classifier.get(rec.pid);
                 info.is_target()
                     || (info.meeting.is_none()
-                        && window::browser_hit(rules, win::hwnd_of(rec.hwnd), &rec.exe, self.shared.all_browsers()))
+                        && window::keyword_hit(rules, win::hwnd_of(rec.hwnd), &rec.exe, self.shared.all_browsers()))
             }
         }
     }
@@ -676,7 +682,12 @@ impl Runtime {
                 self.stats.windows += 1;
             }
             WindowKind::Popup => self.stats.popups += 1,
-            WindowKind::Toast => self.stats.toasts += 1,
+            WindowKind::Toast => {
+                self.stats.toasts += 1;
+                if self.shared.toast_only() {
+                    let _ = self.toast.send(rec.hwnd);
+                }
+            }
         }
     }
 

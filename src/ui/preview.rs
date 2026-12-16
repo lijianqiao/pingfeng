@@ -149,6 +149,7 @@ fn ui_preview() {
                 blacklist_err: None,
                 kw_preview: Some(&preview),
                 elevated: if name == "settings-black" { &elev } else { &[] },
+                toast_senders: &[],
                 recording: false,
                 hotkey_err: None,
                 licenses_open: false,

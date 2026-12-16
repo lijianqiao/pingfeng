@@ -235,7 +235,7 @@ fn build(config: Config, base_rules: Rules) -> Result<State> {
         // 首次引导没有系统 EDIT 子控件，整窗可用云母
         let full = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
         let mica = layer::apply_window_chrome(hwnd, Some(full));
-        let icon = tray::shield_icon(theme::BRAND);
+        let icon = tray::app_hicon(&super::app_icon::NORMAL);
         if let Some(ic) = icon {
             let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(ic.0 as isize)));
             let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(ic.0 as isize)));
@@ -298,7 +298,7 @@ pub(super) fn paint_window(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>) ->
     }
 
     // 标题栏
-    g.fill_icon(rt, &icons::SHIELD, (16.0, 12.0), 16.0, theme::BRAND);
+    g.fill_app_mark(rt, (16.0, 12.0), 16.0, theme::BRAND);
     if let Ok(t) = g.text("屏风", 12.0, theme::W_SEMIBOLD, 0.0) {
         gfx::draw_text(rt, &t, 38.0, (TITLE_H - t.h) / 2.0, theme::TEXT2);
     }
@@ -525,8 +525,7 @@ pub(super) fn paint_window(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>) ->
                             gfx::fill_rrect(rt, pr, pr.h / 2.0, gfx::rgb(theme::BRAND_TINT));
                             let ix = pr.x + 14.0;
                             let iy = pr.y + (pr.h - 20.0) / 2.0;
-                            g.fill_icon(rt, &icons::SHIELD, (ix, iy), 20.0, theme::BRAND);
-                            g.stroke_icon(rt, &icons::CHECK, (ix, iy), 20.0, 0xFFFFFF, 2.2);
+                            g.fill_app_mark(rt, (ix, iy), 20.0, theme::BRAND);
                             gfx::draw_text(rt, &t, ix + 28.0, pr.y + 6.0, theme::BRAND_INK);
                         }
                     }

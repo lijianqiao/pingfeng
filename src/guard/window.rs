@@ -126,15 +126,25 @@ fn has_owner(hwnd: HWND) -> bool {
     unsafe { GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null()) }
 }
 
-/// 浏览器的主窗口：没有主人、不是工具窗、有标题（标题就是当前标签的标题）。
-pub fn is_browser_main(hwnd: HWND) -> bool {
+/// 看标题的主窗口：没有主人、不是工具窗、有标题（浏览器的标题就是当前标签的标题）。
+pub fn is_titled_main(hwnd: HWND) -> bool {
     !has_owner(hwnd) && !is_tool_window(win::styles(hwnd).1) && !win::title(hwnd).is_empty()
 }
 
-/// 浏览器窗口要不要藏：「藏全部浏览器」时全藏，否则看当前标签标题命中关键词没有。
+/// 按标题关键词要不要藏（系统设计「守护 · 标题关键词」）。调用方先排除会议软件和名单程序。
+/// 浏览器：「藏全部浏览器」时全藏，否则看当前标签标题；其它程序：主窗口标题命中关键词，屏风自己和系统外壳窗口除外。
 /// 只看标题、不记标题（系统设计「数据与存储 · 隐私边界」）。
-pub fn browser_hit(rules: &Rules, hwnd: HWND, exe: &str, all: bool) -> bool {
-    rules.is_browser(exe) && is_browser_main(hwnd) && (all || rules.title_hit(&win::title(hwnd)))
+pub fn keyword_hit(rules: &Rules, hwnd: HWND, exe: &str, all_browsers: bool) -> bool {
+    let browser = rules.is_browser(exe);
+    if !browser && rules.keywords.is_empty() || !is_titled_main(hwnd) {
+        return false;
+    }
+    if browser {
+        return all_browsers || rules.title_hit(&win::title(hwnd));
+    }
+    rules.title_hit(&win::title(hwnd))
+        && win::window_pid(hwnd) != std::process::id()
+        && !rules.is_shell_class(&win::class_name(hwnd))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,7 +239,7 @@ pub fn shown_browser_windows(rules: &Rules) -> usize {
     let table = crate::win::process::process_table();
     top_windows()
         .into_iter()
-        .filter(|&h| win::visible(h) && !win::cloaked(h) && is_browser_main(h))
+        .filter(|&h| win::visible(h) && !win::cloaked(h) && is_titled_main(h))
         .filter(|&h| table.get(&win::window_pid(h)).is_some_and(|(_, exe)| rules.is_browser(exe)))
         .count()
 }
@@ -243,7 +253,7 @@ pub fn main_window_of(exe: &str) -> Option<HWND> {
 }
 
 /// 枚举所有要藏的顶层窗口，按 z 序从上到下：可见、没被 DWM 隐藏、尺寸不为 0，
-/// 属于受保护程序，或者是正在显示的系统通知横幅，或者是要藏的浏览器窗口（all_browsers：藏全部浏览器）。
+/// 属于受保护程序，或者是正在显示的系统通知横幅，或者标题命中关键词（all_browsers：藏全部浏览器）。
 pub fn collect_targets(
     classifier: &mut Classifier,
     rules: &Rules,
@@ -267,7 +277,7 @@ pub fn collect_targets(
                 if is_tool_window(win::styles(h).1) { WindowKind::Popup } else { WindowKind::Window }
             } else if is_system_toast(rules, h, &info.exe) {
                 WindowKind::Toast
-            } else if info.meeting.is_none() && browser_hit(rules, h, &info.exe, all_browsers) {
+            } else if info.meeting.is_none() && keyword_hit(rules, h, &info.exe, all_browsers) {
                 WindowKind::Window
             } else {
                 return None;

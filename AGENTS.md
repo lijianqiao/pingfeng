@@ -4,7 +4,7 @@
 
 ## 项目是什么
 
-屏风是 Windows 托盘隐私小工具：按一下老板键（Ctrl+Alt+H），把隐藏名单里的程序窗口、消息弹窗、系统通知横幅、命中关键词的网页藏起来，静音名单程序、暂停正在播放的音视频；再按一下原样恢复。另有双击中键、离开电脑、共享屏幕时自动清场几种触发方式（2026-12-16 起定位改为老板键为主，见系统设计「概述」）。
+屏风是 Windows 托盘隐私小工具：按一下老板键（Ctrl+Alt+H），把隐藏名单里的程序窗口、消息弹窗、系统通知横幅、标题命中关键词的窗口藏起来，静音名单程序、暂停正在播放的音视频；再按一下原样恢复。另有双击中键、离开电脑、共享屏幕时自动清场几种触发方式（2026-12-16 起定位改为老板键为主，见系统设计「概述」）。
 
 - 平台：Windows 10 2004+ / Windows 11，x64。
 - 语言：Rust（edition 2024），单 crate，产物是一个 exe。
@@ -19,12 +19,15 @@
 | v0.2 | 并入 v0.3（看门狗放到 v1.0） | |
 | v0.3 | 托盘 + Direct2D 界面（托盘弹窗、设置、首次引导、关于）和配套功能；第 4 阶段按新定位调整，第 5 阶段新触发方式和暂停播放，第 6 阶段托盘图标（见系统设计「里程碑」） | 完成 |
 | v1.0 | 正式版 | |
+| v1.1 | 腾讯会议、企业微信会议规则；标题关键词对所有程序生效；系统通知横幅可只藏勾选的程序；NSIS 安装包和便携版（不签名）；三折屏风图标；发布 v0.1.0 | 完成 |
 
 ## 目录
 
 ```
 build.rs              把 assets/pingfeng.manifest 嵌进 exe（MSVC）
-assets/               manifest，以后放图标
+installer/            NSIS 安装包脚本（pingfeng.nsi）、便携版使用说明（portable-readme.txt）
+scripts/              package.ps1：编译发布版，打安装包和便携版 zip
+assets/               manifest、exe 图标 pingfeng.ico（cargo run --example make_icon 生成）和 pingfeng.rc
 rules/default.json    默认识别规则，编译进 exe；可被 %LOCALAPPDATA%\Pingfeng\rules.json 覆盖
 src/
   main.rs             入口：日志、单实例、启动恢复、起线程、收尾
@@ -48,7 +51,7 @@ src/
 3. **core 线程**：唯一能改运行状态的地方。状态机、批量隐藏/恢复、写恢复日志。
 4. **音频线程（muter）**：COM MTA，静音/恢复，清场前暂停正在播放的音视频、恢复时让它们继续播放；注册新会话通知，聊天软件新开的音频会话当场静音，保护期间另每 0.5 秒补扫兜底。
 
-另有一个意图线程只装 `WH_MOUSE_LL`，记录最近一次点任务栏/托盘的时刻，识别双击中键，和钩子线程分开，避免钩子线程卡在跨进程 `ShowWindow` 时拖慢全系统鼠标。还有一个托盘扫描线程（第 6 阶段）只找名单程序的托盘图标、把结果发给 core，不改任何东西；藏和放回由 core 做。
+另有一个意图线程只装 `WH_MOUSE_LL`，记录最近一次点任务栏/托盘的时刻，识别双击中键，和钩子线程分开，避免钩子线程卡在跨进程 `ShowWindow` 时拖慢全系统鼠标。还有一个托盘扫描线程（第 6 阶段）只找名单程序的托盘图标、把结果发给 core，不改任何东西；藏和放回由 core 做。还有一个横幅来源线程（v1.1，guard/toast_check.rs）：「只藏勾选的程序」时 core 把快路径藏掉的系统通知横幅交给它，它用 UI Automation 读来源程序名，不是勾选的就带放行标记（Shared）放回；跨进程读要几十毫秒，不能放在钩子回调和 core 里。
 
 硬规则：
 
@@ -70,6 +73,8 @@ cargo fmt
 
 .\target\release\pingfeng.exe             # 运行，控制台看日志
 .\target\release\pingfeng.exe --recover   # 只按恢复日志恢复一次然后退出
+.\target\release\pingfeng.exe --quit      # 让正在运行的屏风恢复全部后退出（安装包用）
+.\scripts\package.ps1                     # 打安装包和便携版 zip，放在 target\dist\（要 NSIS 3）
 ```
 
 - 只用 MSVC 工具链（`x86_64-pc-windows-msvc`）。manifest 靠 MSVC 链接器嵌入。

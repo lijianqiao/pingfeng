@@ -58,6 +58,22 @@ fn run() -> anyhow::Result<()> {
     }
     let _log_guard = logging::init(&paths::logs_dir(), console)?;
     let recover_only = std::env::args().any(|a| a == "--recover");
+    if std::env::args().any(|a| a == "--quit") {
+        // 安装包覆盖安装、卸载前用：让正在运行的屏风先恢复全部再退出
+        let r = win::instance::quit_running(10_000);
+        tracing::info!(
+            "--quit：{}",
+            match r {
+                win::instance::QuitResult::NotRunning => "没有在运行的屏风",
+                win::instance::QuitResult::Quit => "正在运行的屏风已退出",
+                win::instance::QuitResult::Timeout => "等了 10 秒屏风还没退出",
+            }
+        );
+        if r == win::instance::QuitResult::Timeout {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let Some(_lock) = win::instance::InstanceLock::acquire()? else {
         tracing::warn!("已有一个屏风在运行，本次退出");
         return Ok(());
