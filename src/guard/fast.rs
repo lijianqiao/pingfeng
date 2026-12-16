@@ -7,6 +7,7 @@
 //! - 会议软件自己的消息通知按 popups 规则藏。
 //! - Windows 系统通知横幅（QQ 等）按 systemToasts 规则藏：一显示或一去掉云隐就藏，不放行、不恢复。
 //!   横幅分不出是哪个程序的通知，保护期间全部藏（系统设计「守护 · 系统通知横幅」）。
+//! - 托盘「通知」关掉时，弹窗、托盘预览、系统通知横幅都不藏（主窗口照藏）；严格模式下不放行。
 //!
 //! 这里不写盘、不打日志，结果作为 Event 交给 core。
 
@@ -64,7 +65,8 @@ impl FastGuard {
 
         let info = info?;
         let appear = event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_UNCLOAKED;
-        if appear && is_system_toast(&shared.rules, hwnd, &info.exe) {
+        let popups = shared.hide_popups();
+        if appear && popups && is_system_toast(&shared.rules, hwnd, &info.exe) {
             let rec = capture(hwnd, win::window_pid(hwnd), &info.exe, WindowKind::Toast);
             hide(hwnd);
             return Some(Event::FastHidden { rec, latency_ms: win::tick32().wrapping_sub(event_time) });
@@ -74,6 +76,7 @@ impl FastGuard {
         }
         if let Some(app) = &info.meeting
             && event == EVENT_OBJECT_SHOW
+            && popups
         {
             return meeting_popup(shared, hwnd, app, info, event_time);
         }
@@ -106,9 +109,13 @@ impl FastGuard {
             return None;
         }
         let tool = is_tool_window(win::styles(hwnd).1);
+        if tool && !shared.hide_popups() {
+            return None;
+        }
         let click = shared.last_shell_click.load(Ordering::Acquire);
         let since = event_time.wrapping_sub(click);
-        if !tool && click != 0 && since <= shared.rules.timing.intent_ms {
+        let strict = shared.strict.load(Ordering::Acquire);
+        if !tool && !strict && click != 0 && since <= shared.rules.timing.intent_ms {
             self.released.insert(raw);
             return Some(Event::Released { hwnd: raw, exe: info.exe.clone(), since_click_ms: since });
         }

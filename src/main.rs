@@ -1,7 +1,10 @@
-//! 屏风入口：日志 → 单实例 → 按恢复日志补恢复 → 起线程 → 主线程消息循环 → 收尾。
+//! 屏风入口：日志 → 单实例 → 按恢复日志补恢复 → 读配置 → 起线程 → 主线程消息循环 → 收尾。
 //!
-//! 线程：主线程（热键）、core、音频、钩子、意图（鼠标），见 AGENTS.md「线程模型」。
-//! 参数：--recover 只按恢复日志恢复一次然后退出。
+//! 线程：主线程（托盘、热键、界面）、core、音频、钩子、意图（鼠标），见 AGENTS.md「线程模型」。
+//! 参数：--recover 只按恢复日志恢复一次然后退出；--console 开一个控制台看日志。
+//! v0.3 起是 Windows 子系统程序，不弹控制台（控制台会出现在共享画面里）。
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod core;
 #[cfg(windows)]
@@ -28,17 +31,32 @@ fn main() {
 fn main() {
     if let Err(e) = run() {
         tracing::error!("屏风出错退出：{e:#}");
-        eprintln!("屏风出错退出：{e:#}");
+        // 没有控制台，出错要让人看得见
+        let text = windows::core::HSTRING::from(format!("屏风出错退出：{e:#}"));
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                None,
+                &text,
+                windows::core::w!("屏风"),
+                windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+            );
+        }
         std::process::exit(1);
     }
 }
 
 #[cfg(windows)]
 fn run() -> anyhow::Result<()> {
-    use store::{paths, rules::Rules};
+    use store::{config::Config, paths, rules::Rules};
 
     win::init_dpi();
-    let _log_guard = logging::init(&paths::logs_dir())?;
+    let console = std::env::args().any(|a| a == "--console");
+    if console {
+        unsafe {
+            let _ = windows::Win32::System::Console::AllocConsole();
+        }
+    }
+    let _log_guard = logging::init(&paths::logs_dir(), console)?;
     let recover_only = std::env::args().any(|a| a == "--recover");
     let Some(_lock) = win::instance::InstanceLock::acquire()? else {
         tracing::warn!("已有一个屏风在运行，本次退出");
@@ -56,26 +74,50 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let (rules, why) = Rules::load(&paths::rules_override());
-    tracing::info!("{why}：{} 个会议软件，{} 个受保护程序", rules.meeting_apps.len(), rules.protected_apps.len());
-    let shared = core::Shared::new(rules);
+    let (mut rules, why) = Rules::load(&paths::rules_override());
+    let config_path = paths::config_file();
+    let (config, cwhy) = Config::load(&config_path);
+    config.apply(&mut rules);
+    tracing::info!(
+        "{why}：{} 个会议软件，{} 个受保护程序；{cwhy}",
+        rules.meeting_apps.len(),
+        rules.protected_apps.len()
+    );
+    if !config_path.exists()
+        && let Err(e) = config.save(&config_path)
+    {
+        tracing::warn!("写默认配置失败：{e}");
+    }
+    // 开机启动跟配置走（exe 挪了位置也会更新成新路径）
+    if let Err(e) = win::autostart::set(config.autostart) {
+        tracing::warn!("设置开机启动失败：{e}");
+    }
+    let shared = core::Shared::new(rules, &config);
 
+    let ui_hwnd = ui::create_window()?;
     let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
     let (audio_tx, audio_rx) = crossbeam_channel::unbounded();
+    let (ui_tx, ui_rx) = crossbeam_channel::unbounded();
     // core 线程退出时丢掉 done_tx，等它的人就知道恢复做完了
     let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(0);
 
     let audio = muter::spawn(shared.clone(), audio_rx, ev_tx.clone(), journal.clone())?;
-    let runtime = core::runtime::Runtime::new(shared.clone(), audio_tx, &journal)?;
+    let link = core::runtime::UiLink { tx: ui_tx, hwnd: ui_hwnd.0 as usize as u64 };
+    let runtime =
+        core::runtime::Runtime::new(shared.clone(), audio_tx, &journal, config.clone(), config_path.clone(), link)?;
     let core = std::thread::Builder::new().name("core".into()).spawn(move || {
         let _done = done_tx;
         runtime.run(ev_rx);
     })?;
     let (hook, hook_tid) = detector::hook::spawn(shared.clone(), ev_tx.clone())?;
     let (intent, intent_tid) = detector::intent::spawn(shared)?;
-    tracing::info!("屏风已就绪：Ctrl+Alt+H 手动清场/恢复（共享中无效），Ctrl+C 退出");
+    tracing::info!(
+        "屏风已就绪：托盘图标右键或左键打开菜单；{} 清场/恢复，{} 暂停",
+        config.hotkeys.toggle_clear,
+        config.hotkeys.pause
+    );
 
-    ui::run(ev_tx.clone(), done_rx);
+    ui::run(ui_hwnd, ev_tx.clone(), ui_rx, done_rx, config, console);
 
     tracing::info!("正在退出，先恢复全部");
     let _ = ev_tx.send(core::Event::Quit);

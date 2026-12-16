@@ -8,7 +8,9 @@
 //! - 静音前先写恢复日志（本线程自己开一个追加句柄），再动手。
 //! - 原本就静音的会话不碰，恢复时也不取消静音。
 //! - 会议软件和 neverMute 里的进程永远不碰。
-//! - 保护期间每 audio_rescan_ms 补扫一次，聊天软件新开的会话（第一次响铃）也静音。
+//! - 聊天软件平时没有音频会话，来消息要响时才新建一个，所以开始保护时往往扫不到它。每个输出设备都注册
+//!   IAudioSessionNotification，新会话一建立（声音还没真正放出来）就当场静音，防住第一声提示音。
+//!   保护期间再每 audio_rescan_ms 补扫一次兜底（比如中途插上的新耳机）。
 //! - 用户在音量合成器里手动取消了我们的静音，本轮不再强制。
 //! - 单个设备或会话出错就跳过，不让整轮失败。
 //! - 所有调用带固定的事件上下文 GUID，以后可据此区分是我们改的还是用户改的。
@@ -17,17 +19,19 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, Sender, select};
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceCollection, IMMDeviceEnumerator,
-    ISimpleAudioVolume, MMDeviceEnumerator, eRender,
+    DEVICE_STATE_ACTIVE, IAudioSessionControl, IAudioSessionControl2, IAudioSessionManager2, IAudioSessionNotification,
+    IAudioSessionNotification_Impl, IMMDeviceCollection, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+    eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
-use windows::core::{GUID, Interface, PWSTR};
+use windows::core::{GUID, Interface, PWSTR, Ref};
+use windows_core::implement;
 
 use crate::core::{AudioCmd, Event, Shared};
 use crate::store::journal::{AudioRecord, Entry, Journal};
@@ -86,15 +90,103 @@ fn scan_device(devices: &IMMDeviceCollection, i: u32, out: &mut Vec<Session>) ->
         let list = mgr.GetSessionEnumerator()?;
         for j in 0..list.GetCount()? {
             let Ok(ctl) = list.GetSession(j) else { continue };
-            let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else { continue };
-            let Ok(vol) = ctl.cast::<ISimpleAudioVolume>() else { continue };
-            let pid = ctl2.GetProcessId().unwrap_or(0);
-            let inst = pwstr_take(ctl2.GetSessionInstanceIdentifier().unwrap_or(PWSTR::null()));
-            let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-            out.push(Session { key: format!("{dev_id}|{inst}"), pid, muted, vol });
+            if let Some(s) = session_of(&dev_id, &ctl) {
+                out.push(s);
+            }
         }
     }
     Ok(())
+}
+
+fn session_of(dev_id: &str, ctl: &IAudioSessionControl) -> Option<Session> {
+    unsafe {
+        let ctl2 = ctl.cast::<IAudioSessionControl2>().ok()?;
+        let vol = ctl.cast::<ISimpleAudioVolume>().ok()?;
+        let pid = ctl2.GetProcessId().unwrap_or(0);
+        let inst = pwstr_take(ctl2.GetSessionInstanceIdentifier().unwrap_or(PWSTR::null()));
+        let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+        Some(Session { key: format!("{dev_id}|{inst}"), pid, muted, vol })
+    }
+}
+
+/// 回调线程交给音频线程的新会话。
+struct NewSession {
+    session: Session,
+    at: Instant,
+}
+
+// SAFETY: 回调线程和音频线程都在 COM 多线程套间（MTA），MTA 里的接口指针可以跨线程使用。
+unsafe impl Send for NewSession {}
+
+/// 新会话通知：系统在自己的工作线程上回调。这里只取出会话交给音频线程，不写盘、不打日志。
+#[implement(IAudioSessionNotification)]
+struct NewSessionSink {
+    dev_id: String,
+    tx: Sender<NewSession>,
+}
+
+impl IAudioSessionNotification_Impl for NewSessionSink_Impl {
+    fn OnSessionCreated(&self, newsession: Ref<IAudioSessionControl>) -> windows::core::Result<()> {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(ctl) = newsession.as_ref()
+                && let Some(session) = session_of(&self.dev_id, ctl)
+            {
+                let _ = self.tx.send(NewSession { session, at: Instant::now() });
+            }
+        }));
+        Ok(())
+    }
+}
+
+/// 在每个活动输出设备上挂着的新会话通知；丢掉时注销。
+#[derive(Default)]
+struct Watch {
+    regs: Vec<(IAudioSessionManager2, IAudioSessionNotification)>,
+}
+
+impl Watch {
+    /// 重新在所有活动输出设备上注册（开始保护时调，顺便覆盖新插上的设备）。
+    fn refresh(&mut self, tx: &Sender<NewSession>) {
+        self.clear();
+        let devices = unsafe {
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .and_then(|en| en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE))
+        };
+        let Ok(devices) = devices else { return };
+        let count = unsafe { devices.GetCount() }.unwrap_or(0);
+        for i in 0..count {
+            let r: windows::core::Result<()> = unsafe {
+                (|| {
+                    let dev = devices.Item(i)?;
+                    let dev_id = pwstr_take(dev.GetId()?);
+                    let mgr: IAudioSessionManager2 = dev.Activate(CLSCTX_ALL, None)?;
+                    let sink: IAudioSessionNotification = NewSessionSink { dev_id, tx: tx.clone() }.into();
+                    mgr.RegisterSessionNotification(&sink)?;
+                    // 系统的规矩：注册后要取一次会话枚举器，之后才会发通知
+                    let _ = mgr.GetSessionEnumerator();
+                    self.regs.push((mgr, sink));
+                    Ok(())
+                })()
+            };
+            if let Err(e) = r {
+                tracing::debug!("一个输出设备没挂上新会话通知：{e}");
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        for (mgr, sink) in self.regs.drain(..) {
+            unsafe {
+                let _ = mgr.UnregisterSessionNotification(&sink);
+            }
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 fn set_mute(s: &Session, mute: bool) -> bool {
@@ -115,50 +207,78 @@ struct Muter {
     journal: Option<Journal>,
     round: Round,
     active: bool,
+    watch: Watch,
+    new_tx: Sender<NewSession>,
 }
 
 impl Muter {
     fn mute_new(&mut self) {
+        // 托盘「声音」关着：不静音新会话（已经静音的照常在结束时恢复）
+        if !self.shared.mute_apps() {
+            return;
+        }
         let sessions = scan();
         let pids: Vec<u32> = sessions.iter().map(|s| s.pid).collect();
         let infos = self.classifier.get_many(&pids);
         for (s, info) in sessions.iter().zip(infos) {
-            if s.pid == 0 || !info.is_target() || info.never_mute {
-                continue;
+            self.consider(s, &info, None);
+        }
+    }
+
+    /// 新会话通知送来的会话：当场判断、静音。
+    fn on_new_session(&mut self, n: NewSession) {
+        if !self.active || !self.shared.mute_apps() || n.session.pid == 0 {
+            return;
+        }
+        let info = self.classifier.get(n.session.pid);
+        self.consider(&n.session, &info, Some(n.at));
+    }
+
+    /// 一个会话该不该静音、静音它。from_notify：新会话通知送来的时刻（日志里记从通知到静音用了多久）。
+    fn consider(&mut self, s: &Session, info: &crate::win::process::ProcInfo, from_notify: Option<Instant>) {
+        if s.pid == 0 || !info.is_target() || info.never_mute {
+            return;
+        }
+        if let Some((prev, exe)) = self.round.touched.get(&s.key) {
+            if !*prev && !s.muted && self.round.overridden.insert(s.key.clone()) {
+                tracing::info!("{exe}（pid {}）被手动取消静音，本次共享不再强制", s.pid);
             }
-            if let Some((prev, exe)) = self.round.touched.get(&s.key) {
-                if !*prev && !s.muted && self.round.overridden.insert(s.key.clone()) {
-                    tracing::info!("{exe}（pid {}）被手动取消静音，本次共享不再强制", s.pid);
-                }
-                continue;
+            return;
+        }
+        if s.muted {
+            tracing::info!("{}（pid {}）原本就静音，保持", info.exe, s.pid);
+            self.round.touched.insert(s.key.clone(), (true, info.exe.clone()));
+            return;
+        }
+        // 先写恢复日志，再静音；日志写不进去就不碰这个会话
+        let rec = AudioRecord { key: s.key.clone(), pid: s.pid, exe: info.exe.clone(), prev_mute: false };
+        let logged = match self.journal.as_mut().map(|j| j.append(&Entry::Audio(rec))) {
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
+                tracing::error!("写恢复日志失败，不静音 {}：{e}", info.exe);
+                false
             }
-            if s.muted {
-                tracing::info!("{}（pid {}）原本就静音，保持", info.exe, s.pid);
-                self.round.touched.insert(s.key.clone(), (true, info.exe.clone()));
-                continue;
+            None => false,
+        };
+        if !logged {
+            // 记成「原本静音」，本轮不再尝试，也不会去取消静音
+            self.round.touched.insert(s.key.clone(), (true, info.exe.clone()));
+            return;
+        }
+        let ok = set_mute(s, true);
+        self.round.touched.insert(s.key.clone(), (false, info.exe.clone()));
+        if ok {
+            match from_notify {
+                Some(t) => tracing::info!(
+                    "已静音 {}（pid {}，新会话，通知到静音 {} ms）",
+                    info.exe,
+                    s.pid,
+                    t.elapsed().as_millis()
+                ),
+                None => tracing::info!("已静音 {}（pid {}）", info.exe, s.pid),
             }
-            // 先写恢复日志，再静音；日志写不进去就不碰这个会话
-            let rec = AudioRecord { key: s.key.clone(), pid: s.pid, exe: info.exe.clone(), prev_mute: false };
-            let logged = match self.journal.as_mut().map(|j| j.append(&Entry::Audio(rec))) {
-                Some(Ok(())) => true,
-                Some(Err(e)) => {
-                    tracing::error!("写恢复日志失败，不静音 {}：{e}", info.exe);
-                    false
-                }
-                None => false,
-            };
-            if !logged {
-                // 记成「原本静音」，本轮不再尝试，也不会去取消静音
-                self.round.touched.insert(s.key.clone(), (true, info.exe.clone()));
-                continue;
-            }
-            let ok = set_mute(s, true);
-            self.round.touched.insert(s.key.clone(), (false, info.exe.clone()));
-            if ok {
-                tracing::info!("已静音 {}（pid {}）", info.exe, s.pid);
-            } else {
-                tracing::warn!("静音失败 {}（pid {}）", info.exe, s.pid);
-            }
+        } else {
+            tracing::warn!("静音失败 {}（pid {}）", info.exe, s.pid);
         }
     }
 
@@ -189,29 +309,47 @@ impl Muter {
         n
     }
 
-    fn run(&mut self, rx: Receiver<AudioCmd>, tx: Sender<Event>) {
+    fn run(&mut self, rx: Receiver<AudioCmd>, new_rx: Receiver<NewSession>, tx: Sender<Event>) {
         let rescan = Duration::from_millis(self.shared.rules.timing.audio_rescan_ms.max(100));
+        // 不在保护时也挂着通知（新会话直接丢掉），开始保护时再按当时的设备重挂一次
+        self.watch.refresh(&self.new_tx);
         loop {
-            let cmd = if self.active {
-                rx.recv_timeout(rescan)
+            // None：超时补扫；Some(None)：通道断了
+            let cmd: Option<Option<AudioCmd>> = if self.active {
+                select! {
+                    recv(rx) -> c => Some(c.ok()),
+                    recv(new_rx) -> n => {
+                        if let Ok(n) = n {
+                            self.on_new_session(n);
+                        }
+                        continue;
+                    }
+                    default(rescan) => None,
+                }
             } else {
-                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                select! {
+                    recv(rx) -> c => Some(c.ok()),
+                    recv(new_rx) -> _ => continue,
+                }
             };
             match cmd {
-                Ok(AudioCmd::Mute) => {
+                Some(Some(AudioCmd::Mute)) => {
                     if !self.active {
                         self.active = true;
                         self.classifier.clear();
+                        // 先把所有进程分类好，新会话来时不用再拍进程快照，静音更快
+                        self.classifier.prime();
+                        self.watch.refresh(&self.new_tx);
                         self.mute_new();
                     }
                 }
-                Ok(AudioCmd::Unmute) => {
+                Some(Some(AudioCmd::Unmute)) => {
                     let unmuted = if self.active { self.unmute_all() } else { 0 };
                     self.active = false;
                     let _ = tx.send(Event::AudioRestored { unmuted });
                 }
-                Err(RecvTimeoutError::Timeout) => self.mute_new(),
-                Ok(AudioCmd::Quit) | Err(RecvTimeoutError::Disconnected) => {
+                None => self.mute_new(),
+                Some(Some(AudioCmd::Quit)) | Some(None) => {
                     if self.active {
                         self.unmute_all();
                     }
@@ -247,14 +385,17 @@ pub fn spawn(
         let journal = Journal::open(&journal_path)
             .inspect_err(|e| tracing::error!("音频线程打不开恢复日志，本次不静音：{e}"))
             .ok();
+        let (new_tx, new_rx) = crossbeam_channel::unbounded();
         let mut m = Muter {
             classifier: Classifier::new(shared.rules.clone()),
             shared,
             journal,
             round: Round::default(),
             active: false,
+            watch: Watch::default(),
+            new_tx,
         };
-        m.run(rx, tx);
+        m.run(rx, new_rx, tx);
         drop(m);
         unsafe { CoUninitialize() };
     })

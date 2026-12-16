@@ -6,22 +6,42 @@
 //! - 结束保护：先关快路径，再让音频线程取消静音，然后按隐藏的逆序恢复窗口；
 //!   共享中放行过的窗口不挪位置，只显示出来。弹窗、托盘预览、系统通知横幅只藏不恢复。
 //! - 窗口和声音都恢复完，清空恢复日志。
+//! - 界面改了配置：存盘，能立即生效的开关立即生效；状态变了把快照推给界面。
 //!
 //! 定时器（预警超时、共享结束缓冲、暂停到期）靠 recv_timeout 到点喂 Tick。
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::machine::{Input, Machine, Output};
-use super::{AudioCmd, Event, Shared};
+use super::{AudioCmd, Event, Shared, Snapshot, UiMsg, WM_CORE};
 use crate::guard::window::{self, RestoreResult};
+use crate::store::config::Config;
 use crate::store::journal::{Entry, Journal, KEEP_DONE, WindowKind, WindowRecord};
 use crate::win::{self, process::Classifier};
+
+/// 往界面线程发消息：先放进 channel，再 PostMessage 叫醒界面的隐藏窗口。
+pub struct UiLink {
+    pub tx: Sender<UiMsg>,
+    pub hwnd: u64,
+}
+
+impl UiLink {
+    fn send(&self, msg: UiMsg) {
+        if self.tx.send(msg).is_ok() {
+            unsafe {
+                let _ = PostMessageW(Some(win::hwnd_of(self.hwnd)), WM_CORE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
 
 /// 本轮保护的计数，结束时打一行日志。
 #[derive(Default)]
@@ -46,13 +66,26 @@ pub struct Runtime {
     /// 已让音频线程取消静音，还没收到回执
     audio_pending: bool,
     stats: Stats,
+    config: Config,
+    config_path: PathBuf,
+    ui: UiLink,
+    last_snapshot: Option<Snapshot>,
 }
 
 impl Runtime {
     /// 打不开恢复日志就不启动：没有日志不能动别人的窗口。
-    pub fn new(shared: Arc<Shared>, audio: Sender<AudioCmd>, journal_path: &Path) -> std::io::Result<Runtime> {
+    pub fn new(
+        shared: Arc<Shared>,
+        audio: Sender<AudioCmd>,
+        journal_path: &Path,
+        config: Config,
+        config_path: PathBuf,
+        ui: UiLink,
+    ) -> std::io::Result<Runtime> {
+        let mut machine = Machine::new(shared.rules.timing.clone());
+        machine.handle(Input::SetDisabledMeetings(config.disabled_meetings(&shared.rules)), win::now_ms());
         Ok(Runtime {
-            machine: Machine::new(shared.rules.timing.clone()),
+            machine,
             journal: Journal::open(journal_path)?,
             classifier: Classifier::new(shared.rules.clone()),
             shared,
@@ -61,10 +94,15 @@ impl Runtime {
             released: HashSet::new(),
             audio_pending: false,
             stats: Stats::default(),
+            config,
+            config_path,
+            ui,
+            last_snapshot: None,
         })
     }
 
     pub fn run(mut self, rx: Receiver<Event>) {
+        self.push_snapshot();
         loop {
             let ev = match self.machine.next_deadline() {
                 Some(t) => rx.recv_timeout(Duration::from_millis(t.saturating_sub(win::now_ms()))),
@@ -113,26 +151,79 @@ impl Runtime {
                 self.audio_pending = false;
                 self.clear_journal_if_done();
             }
+            Event::Config(c) => self.set_config(*c),
             Event::Quit => {}
         }
     }
 
     fn feed(&mut self, input: Input) {
+        let now = win::now_ms();
         if input != Input::Tick {
             tracing::info!("输入：{input:?}");
         }
-        for out in self.machine.handle(input, win::now_ms()) {
+        if input == Input::ToggleClear && self.machine.clear_locked(now) {
+            // 只写日志，屏幕上什么都不显示（静默原则）
+            tracing::info!("共享中已在保护，热键不起作用");
+        }
+        for out in self.machine.handle(input, now) {
             match out {
                 Output::Protect { silent } => self.protect(silent),
                 Output::Release => self.release(),
                 Output::SessionStart { app } => tracing::info!("★ 共享开始：{app}"),
-                Output::SessionEnd { app, duration_ms } => {
-                    tracing::info!("★ 共享结束：{app}，时长 {:.1} 秒", duration_ms as f64 / 1000.0)
-                }
+                Output::SessionEnd { app, duration_ms, protected } => tracing::info!(
+                    "★ 共享结束：{app}，时长 {:.1} 秒{}",
+                    duration_ms as f64 / 1000.0,
+                    if protected { "" } else { "（全程未清场）" }
+                ),
                 Output::WarnTimedOut => tracing::info!("预警后没等到共享开始，撤销清场（记一次误触发）"),
                 Output::ModeChanged { from, to } => tracing::info!("状态：{} → {}", from.label(), to.label()),
             }
         }
+        self.push_snapshot();
+    }
+
+    /// 状态有变化才推给界面（Tick 很多，大多没变化）。
+    fn push_snapshot(&mut self) {
+        let now = win::now_ms();
+        let snap = Snapshot {
+            mode: self.machine.mode(),
+            protecting: self.machine.protecting(),
+            // 只精确到分钟，免得每次 Tick 都算「变了」
+            paused_left_ms: self.machine.paused_until().map(|t| t.saturating_sub(now).div_ceil(60_000) * 60_000),
+        };
+        if self.last_snapshot.as_ref() != Some(&snap) {
+            self.last_snapshot = Some(snap.clone());
+            self.ui.send(UiMsg::State(snap));
+        }
+    }
+
+    /// 界面改了配置：存盘，开关立即生效（不回头补藏或补恢复），会议软件开关从下一次共享起生效。
+    fn set_config(&mut self, c: Config) {
+        if c == self.config {
+            return;
+        }
+        if let Err(e) = c.save(&self.config_path) {
+            tracing::error!("保存配置失败：{e}");
+        }
+        self.shared.apply_config(&c);
+        if c.autostart != self.config.autostart {
+            match win::autostart::set(c.autostart) {
+                Ok(()) => tracing::info!("开机启动已{}", if c.autostart { "打开" } else { "关闭" }),
+                Err(e) => tracing::warn!("设置开机启动失败：{e}"),
+            }
+        }
+        if c.blacklist != self.config.blacklist || c.custom_apps != self.config.custom_apps {
+            tracing::info!("黑名单改动下次启动生效");
+        }
+        let disabled = c.disabled_meetings(&self.shared.rules);
+        tracing::info!(
+            "配置已更新：通知 {}，声音 {}，关掉的会议软件 {:?}",
+            on_off(c.features.mute_notifications),
+            on_off(c.features.mute_apps),
+            disabled
+        );
+        self.config = c;
+        self.feed(Input::SetDisabledMeetings(disabled));
     }
 
     fn append(&mut self, e: &Entry) -> bool {
@@ -181,7 +272,11 @@ impl Runtime {
         self.shared.guard_active.store(true, Ordering::Release);
 
         self.classifier.clear();
+        let popups = self.shared.hide_popups();
         for (hwnd, pid, exe, kind) in window::collect_targets(&mut self.classifier, &self.shared.rules) {
+            if !popups && kind != WindowKind::Window {
+                continue;
+            }
             let rec = window::capture(hwnd, pid, &exe, kind);
             // 先写恢复日志，再隐藏；写不进去就不碰这个窗口
             if kind == WindowKind::Window && !self.append(&Entry::Window(rec.clone())) {
@@ -271,4 +366,8 @@ impl Runtime {
             tracing::warn!("归档恢复日志失败：{e}");
         }
     }
+}
+
+fn on_off(b: bool) -> &'static str {
+    if b { "开" } else { "关" }
 }

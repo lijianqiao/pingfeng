@@ -1,4 +1,4 @@
-//! 日志：控制台 + %LOCALAPPDATA%\Pingfeng\logs\pingfeng.YYYY-MM-DD.log，按天滚动，留 7 天。
+//! 日志：%LOCALAPPDATA%\Pingfeng\logs\pingfeng.YYYY-MM-DD.log，按天滚动，留 7 天；有控制台（--console）时也打到控制台。
 //! 级别用环境变量 PINGFENG_LOG 调，默认 info。
 
 use std::path::Path;
@@ -28,7 +28,7 @@ impl FormatTime for LocalTime {
 }
 
 /// 返回的 guard 要一直持有到程序结束，否则文件日志会丢最后几行。
-pub fn init(dir: &Path) -> anyhow::Result<WorkerGuard> {
+pub fn init(dir: &Path, console: bool) -> anyhow::Result<WorkerGuard> {
     std::fs::create_dir_all(dir)?;
     let appender = Builder::new()
         .rotation(Rotation::DAILY)
@@ -40,7 +40,9 @@ pub fn init(dir: &Path) -> anyhow::Result<WorkerGuard> {
     let filter = EnvFilter::try_from_env("PINGFENG_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_timer(LocalTime).with_target(false).with_ansi(false))
+        .with(
+            console.then(|| tracing_subscriber::fmt::layer().with_timer(LocalTime).with_target(false).with_ansi(false)),
+        )
         .with(
             tracing_subscriber::fmt::layer()
                 .with_timer(LocalTime)

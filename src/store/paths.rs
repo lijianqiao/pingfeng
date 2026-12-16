@@ -19,6 +19,11 @@ pub fn journal_file() -> PathBuf {
     data_dir().join("recovery.journal")
 }
 
+/// 用户配置。
+pub fn config_file() -> PathBuf {
+    data_dir().join("config.json")
+}
+
 /// 用户本地覆盖的规则文件，存在就优先用它。
 pub fn rules_override() -> PathBuf {
     data_dir().join("rules.json")

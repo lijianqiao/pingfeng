@@ -80,6 +80,14 @@ impl Classifier {
         info
     }
 
+    /// 一次快照把当前所有进程都分类好（开始保护时调，之后新会话来时直接查缓存）。
+    pub fn prime(&mut self) {
+        let table = process_table();
+        for &p in table.keys() {
+            self.cache.entry(p).or_insert_with(|| Arc::new(classify(&self.rules, p, &table)));
+        }
+    }
+
     /// 一次快照分类多个 pid（批量枚举窗口、扫音频会话时用）。
     pub fn get_many(&mut self, pids: &[u32]) -> Vec<Arc<ProcInfo>> {
         if pids.iter().any(|p| !self.cache.contains_key(p)) {

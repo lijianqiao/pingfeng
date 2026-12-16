@@ -1,21 +1,22 @@
 //! 屏风状态机（纯逻辑，不碰 Win32，可单测）。规格见 docs「屏风 系统设计」的「核心状态机与事件」。
 //!
-//! 5 个状态：待命、预警、共享中、手动保护、暂停。内部由几个标志推导：
-//! - sharing：有会议软件正在共享（多个会议同时共享时，全部结束才算结束）
-//! - warning：会议软件刚开始抓屏，2 秒内等「共享开始」，等不到就撤销（记一次误触发）
+//! 6 个显示状态：待命、预警、共享中（静默保护）、未清场、手动保护、暂停。内部由几个标志推导：
+//! - sharing：正在共享的会议软件，以及开始时它算不算「受保护」（当时没暂停、会议软件开关开着）。
+//!   多个会议同时共享时，全部结束才算结束。会议软件开关改了只影响之后开始的共享
+//! - warning：受保护的会议软件刚开始抓屏，2 秒内等「共享开始」，等不到就撤销（记一次误触发）
 //! - manual：用户按热键手动清场；手动保护期间开始共享，共享结束后回到手动保护
-//! - paused：暂停 1 小时。进入暂停立即完整恢复，暂停期间忽略共享检测事件和热键
+//! - paused：暂停 1 小时。进入暂停立即完整恢复；暂停期间不自动清场，但照样记下共享（显示「未清场」）
 //!
-//! 是否保护 = sharing 或 warning 或 共享结束缓冲期 或 manual（暂停时这些都已清空）。
-//! 共享中、预警中按热键无效，避免误恢复。
+//! 是否保护 = 受保护的共享 或 warning 或 共享结束缓冲期 或 manual。
+//! 共享中正在保护时按热键无效（避免误恢复）；「未清场」时按热键只能清场。
 //! 共享结束后还要再保护 end_grace 毫秒，等会议软件的边框收干净再恢复。
 //! 状态机只输出「开始保护 / 结束保护」等指令，具体怎么藏、怎么静音由 runtime 执行。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::store::rules::Timing;
 
-/// 给用户看的状态名（日志、以后的托盘）。
+/// 给用户看的状态（日志、托盘状态词）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// 待命：没共享，没手动清场
@@ -24,9 +25,11 @@ pub enum Mode {
     Warning,
     /// 共享中（静默保护）
     Sharing,
-    /// 手动保护：热键清场
+    /// 共享中但没在保护：暂停中，或会议软件被关掉
+    Unguarded,
+    /// 手动保护：热键清场，没在共享
     Manual,
-    /// 已暂停
+    /// 已暂停，没在共享
     Paused,
 }
 
@@ -36,6 +39,7 @@ impl Mode {
             Mode::Idle => "待命",
             Mode::Warning => "预警",
             Mode::Sharing => "共享中",
+            Mode::Unguarded => "未清场",
             Mode::Manual => "手动保护",
             Mode::Paused => "已暂停",
         }
@@ -50,18 +54,19 @@ pub enum Input {
     ShareStart { app: String },
     /// 共享结束（边框隐藏或销毁）
     ShareEnd { app: String },
-    /// Ctrl+Alt+H：待命 ↔ 手动保护；共享中、预警中、暂停中无效
+    /// Ctrl+Alt+H / 立即清场：待命 ↔ 手动保护；共享中正在保护时无效，「未清场」时只能清场
     ToggleClear,
     /// 暂停 1 小时 / 继续
-    #[allow(dead_code)] // v0.2 托盘菜单「暂停 1 小时」用，目前只有单测用
     TogglePause,
+    /// 设置里关掉的会议软件（只影响之后开始的共享）
+    SetDisabledMeetings(BTreeSet<String>),
     /// 定时器到点（预警超时、共享结束缓冲、暂停到期）
     Tick,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
-    /// 开始保护：批量隐藏窗口、静音、打开快路径。silent=共享相关（不得有任何提示）
+    /// 开始保护：批量隐藏窗口、静音、打开快路径。silent=有共享相关（不得有任何提示）
     Protect {
         silent: bool,
     },
@@ -70,9 +75,11 @@ pub enum Output {
     SessionStart {
         app: String,
     },
+    /// 一次共享结束。protected：这次共享期间有没有保护过（战报用）
     SessionEnd {
         app: String,
         duration_ms: u64,
+        protected: bool,
     },
     /// 预警后没等到共享开始：误触发（选共享时取消、截图功能也用了抓屏等）
     WarnTimedOut,
@@ -83,15 +90,24 @@ pub enum Output {
 }
 
 #[derive(Debug)]
+struct Session {
+    app: String,
+    start: u64,
+    protected: bool,
+}
+
+#[derive(Debug)]
 pub struct Machine {
     timing: Timing,
-    sharing: BTreeSet<String>,
+    /// 正在共享的会议软件 -> 开始时是否受保护（会议软件开关开着）
+    sharing: BTreeMap<String, bool>,
+    disabled: BTreeSet<String>,
     warn_until: Option<u64>,
     end_grace_until: Option<u64>,
     manual: bool,
     paused_until: Option<u64>,
     protecting: bool,
-    session: Option<(String, u64)>,
+    session: Option<Session>,
     mode: Mode,
 }
 
@@ -99,7 +115,8 @@ impl Machine {
     pub fn new(timing: Timing) -> Machine {
         Machine {
             timing,
-            sharing: BTreeSet::new(),
+            sharing: BTreeMap::new(),
+            disabled: BTreeSet::new(),
             warn_until: None,
             end_grace_until: None,
             manual: false,
@@ -114,13 +131,17 @@ impl Machine {
         self.protecting
     }
 
-    #[allow(dead_code)] // 目前只有单测用，v0.2 托盘显示状态时用
     pub fn mode(&self) -> Mode {
         self.mode
     }
 
     pub fn sharing(&self) -> bool {
         !self.sharing.is_empty()
+    }
+
+    /// 暂停到期的时刻（毫秒），没暂停为 None。
+    pub fn paused_until(&self) -> Option<u64> {
+        self.paused_until
     }
 
     /// 下一个需要喂 Tick 的时刻（毫秒）。
@@ -140,13 +161,28 @@ impl Machine {
         self.end_grace_until.is_some_and(|t| now < t)
     }
 
+    /// 和共享有关（共享中、预警中、共享结束缓冲中）
+    fn share_like(&self, now: u64) -> bool {
+        self.sharing() || self.warning(now) || self.in_grace(now)
+    }
+
+    /// 共享中正在保护：这时按清场热键不起作用（避免误恢复）
+    pub fn clear_locked(&self, now: u64) -> bool {
+        self.share_like(now) && self.protecting
+    }
+
+    /// 有受保护的共享：没暂停，且至少一个正在共享的会议软件开始时开关是开的。
+    fn guarded(&self, now: u64) -> bool {
+        !self.paused(now) && self.sharing.values().any(|&g| g)
+    }
+
     fn compute_mode(&self, now: u64) -> Mode {
-        if self.paused(now) {
-            Mode::Paused
-        } else if self.sharing() {
-            Mode::Sharing
+        if self.sharing() {
+            if self.protecting { Mode::Sharing } else { Mode::Unguarded }
         } else if self.manual {
             Mode::Manual
+        } else if self.paused(now) {
+            Mode::Paused
         } else if self.warning(now) {
             Mode::Warning
         } else {
@@ -155,57 +191,70 @@ impl Machine {
     }
 
     fn end_session(&mut self, now: u64, out: &mut Vec<Output>) {
-        if let Some((first, start)) = self.session.take() {
-            out.push(Output::SessionEnd { app: first, duration_ms: now.saturating_sub(start) });
+        if let Some(s) = self.session.take() {
+            out.push(Output::SessionEnd {
+                app: s.app,
+                duration_ms: now.saturating_sub(s.start),
+                protected: s.protected,
+            });
         }
     }
 
     pub fn handle(&mut self, input: Input, now: u64) -> Vec<Output> {
         let mut out = Vec::new();
         let paused = self.paused(now);
+        let was_guarded = self.guarded(now);
         match input {
-            // 暂停期间忽略检测事件
-            Input::CaptureWarn { .. } | Input::ShareStart { .. } | Input::ShareEnd { .. } if paused => {}
-            Input::CaptureWarn { .. } => {
-                if !self.sharing() {
+            Input::CaptureWarn { app } => {
+                if !paused && !self.disabled.contains(&app) && !was_guarded {
                     self.warn_until = Some(now + self.timing.warn_timeout_ms);
                 }
             }
             Input::ShareStart { app } => {
-                self.warn_until = None;
-                self.end_grace_until = None;
-                if self.sharing.insert(app.clone()) && self.session.is_none() {
-                    self.session = Some((app.clone(), now));
-                    out.push(Output::SessionStart { app });
+                let guarded = !self.disabled.contains(&app);
+                if guarded && !paused {
+                    self.warn_until = None;
+                    self.end_grace_until = None;
+                }
+                if !self.sharing.contains_key(&app) {
+                    self.sharing.insert(app.clone(), guarded);
+                    if self.session.is_none() {
+                        self.session = Some(Session { app: app.clone(), start: now, protected: false });
+                        out.push(Output::SessionStart { app });
+                    }
                 }
             }
             Input::ShareEnd { app } => {
-                if self.sharing.remove(&app) && self.sharing.is_empty() {
-                    if self.protecting {
+                if self.sharing.remove(&app).is_some() {
+                    if was_guarded && !self.guarded(now) && self.protecting {
                         self.end_grace_until = Some(now + self.timing.end_grace_ms);
                     }
-                    self.end_session(now, &mut out);
+                    if self.sharing.is_empty() {
+                        self.end_session(now, &mut out);
+                    }
                 }
             }
             Input::ToggleClear => {
-                // 共享中、预警中、缓冲期、暂停中按热键无效，避免误恢复
-                if !paused && !self.sharing() && !self.warning(now) && !self.in_grace(now) {
+                if !self.share_like(now) {
                     self.manual = !self.manual;
+                } else if !self.protecting {
+                    // 「未清场」：只能清场，共享结束后按手动保护处理
+                    self.manual = true;
                 }
+                // 共享中正在保护：无效，避免误恢复
             }
             Input::TogglePause => {
                 if paused {
                     self.paused_until = None;
                 } else {
-                    // 进入暂停：立即完整恢复，丢掉当前的共享、预警和手动保护
+                    // 进入暂停：立即完整恢复，丢掉预警、缓冲和手动保护；共享照样记着
                     self.paused_until = Some(now + self.timing.pause_minutes * 60_000);
                     self.manual = false;
                     self.warn_until = None;
                     self.end_grace_until = None;
-                    self.sharing.clear();
-                    self.end_session(now, &mut out);
                 }
             }
+            Input::SetDisabledMeetings(set) => self.disabled = set,
             Input::Tick => {}
         }
         // 清掉过期的定时器
@@ -221,10 +270,15 @@ impl Machine {
         }
 
         let share_like = self.sharing() || self.warning(now) || self.in_grace(now);
-        let want = share_like || self.manual;
+        let want = self.guarded(now) || self.warning(now) || self.in_grace(now) || self.manual;
         if want != self.protecting {
             self.protecting = want;
             out.push(if want { Output::Protect { silent: share_like } } else { Output::Release });
+        }
+        if self.protecting
+            && let Some(s) = self.session.as_mut()
+        {
+            s.protected = true;
         }
         let mode = self.compute_mode(now);
         if mode != self.mode {
@@ -269,7 +323,7 @@ mod tests {
         // 远超预警超时，共享仍在，不撤销
         assert!(s.handle(Input::Tick, 5_000).is_empty());
         let o = s.handle(end(), 10_000);
-        assert!(has(&o, &Output::SessionEnd { app: "feishu".into(), duration_ms: 9_850 }));
+        assert!(has(&o, &Output::SessionEnd { app: "feishu".into(), duration_ms: 9_850, protected: true }));
         assert!(s.protecting(), "缓冲期内还保护着");
         assert_eq!(s.next_deadline(), Some(10_150));
         let o = s.handle(Input::Tick, 10_150);
@@ -320,41 +374,88 @@ mod tests {
     }
 
     #[test]
-    fn pause_during_share_restores_immediately() {
+    fn pause_during_share_restores_and_becomes_unguarded() {
         let mut s = m();
         s.handle(start(), 0);
         let o = s.handle(Input::TogglePause, 1_000);
         assert!(has(&o, &Output::Release), "进入暂停立即完整恢复");
-        assert!(has(&o, &Output::SessionEnd { app: "feishu".into(), duration_ms: 1_000 }));
+        assert_eq!(s.mode(), Mode::Unguarded, "共享照样记着，显示未清场");
+        let o = s.handle(end(), 2_000);
+        assert!(has(&o, &Output::SessionEnd { app: "feishu".into(), duration_ms: 2_000, protected: true }));
         assert_eq!(s.mode(), Mode::Paused);
-        assert!(!s.sharing());
     }
 
     #[test]
-    fn pause_ignores_detection_and_lasts_one_hour() {
+    fn pause_skips_auto_clear_and_lasts_one_hour() {
         let mut s = m();
         s.handle(Input::TogglePause, 0);
         assert_eq!(s.next_deadline(), Some(HOUR));
         assert!(!s.handle(warn(), 10).iter().any(|x| matches!(x, Output::Protect { .. })));
         assert!(!s.handle(start(), 20).iter().any(|x| matches!(x, Output::Protect { .. })));
-        assert_eq!(s.mode(), Mode::Paused);
-        // 到期回到待命；暂停期间的共享已被忽略，不会补保护
+        assert_eq!(s.mode(), Mode::Unguarded);
+        let o = s.handle(end(), 30);
+        assert!(has(&o, &Output::SessionEnd { app: "feishu".into(), duration_ms: 10, protected: false }));
         let o = s.handle(Input::Tick, HOUR);
         assert!(has(&o, &Output::ModeChanged { from: Mode::Paused, to: Mode::Idle }));
         assert!(!s.protecting());
-        // 之后新的共享照常保护
         assert!(has(&s.handle(start(), HOUR + 10), &Output::Protect { silent: true }));
     }
 
     #[test]
-    fn pause_clears_manual_and_resume_works() {
+    fn pause_expiring_during_share_starts_protection() {
+        let mut s = m();
+        s.handle(Input::TogglePause, 0);
+        s.handle(start(), 10);
+        let o = s.handle(Input::Tick, HOUR);
+        assert!(has(&o, &Output::Protect { silent: true }));
+        assert_eq!(s.mode(), Mode::Sharing);
+    }
+
+    #[test]
+    fn pause_clears_manual_and_manual_still_works() {
         let mut s = m();
         s.handle(Input::ToggleClear, 0);
         assert!(has(&s.handle(Input::TogglePause, 10), &Output::Release));
-        assert!(s.handle(Input::ToggleClear, 20).is_empty(), "暂停中热键无效");
+        assert_eq!(s.mode(), Mode::Paused);
+        // 暂停只是不自动清场，手动清场照常
+        assert!(has(&s.handle(Input::ToggleClear, 20), &Output::Protect { silent: false }));
+        assert_eq!(s.mode(), Mode::Manual);
+        s.handle(Input::ToggleClear, 25);
         let o = s.handle(Input::TogglePause, 30);
         assert!(has(&o, &Output::ModeChanged { from: Mode::Paused, to: Mode::Idle }));
         assert!(!s.protecting());
+    }
+
+    #[test]
+    fn unguarded_share_hotkey_only_clears() {
+        let mut s = m();
+        s.handle(Input::TogglePause, 0);
+        s.handle(start(), 10);
+        let o = s.handle(Input::ToggleClear, 20);
+        assert!(has(&o, &Output::Protect { silent: true }), "未清场时按热键开始保护，静默");
+        assert_eq!(s.mode(), Mode::Sharing);
+        assert!(s.clear_locked(30));
+        assert!(s.handle(Input::ToggleClear, 30).is_empty(), "开始保护后按热键无效");
+        s.handle(end(), 40);
+        assert_eq!(s.mode(), Mode::Manual, "共享结束后按手动保护处理");
+        assert!(s.protecting());
+    }
+
+    #[test]
+    fn disabled_meeting_is_unguarded() {
+        let mut s = m();
+        s.handle(Input::SetDisabledMeetings(["feishu".to_string()].into()), 0);
+        assert!(s.handle(warn(), 10).iter().all(|x| !matches!(x, Output::Protect { .. })));
+        s.handle(start(), 20);
+        assert_eq!(s.mode(), Mode::Unguarded);
+        assert!(!s.protecting());
+        // 共享中把开关打开，不影响这次共享
+        s.handle(Input::SetDisabledMeetings(BTreeSet::new()), 30);
+        assert!(!s.protecting());
+        let o = s.handle(end(), 40);
+        assert!(has(&o, &Output::SessionEnd { app: "feishu".into(), duration_ms: 20, protected: false }));
+        // 下一次共享照常保护
+        assert!(has(&s.handle(start(), 50), &Output::Protect { silent: true }));
     }
 
     #[test]
