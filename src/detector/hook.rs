@@ -77,9 +77,8 @@ unsafe extern "system" fn on_event(
 }
 
 fn handle(st: &mut HookState, hwnd: HWND, event: u32, event_time: u32) {
-    if st.guard.sync(&st.shared) {
-        st.classifier.clear();
-    }
+    // 换代时不用再清分类缓存：缓存按 (pid, 创建时间) 认，pid 被复用会自己发现（win::process）
+    st.guard.sync(&st.shared);
     if event == EVENT_OBJECT_NAMECHANGE && !st.shared.guard_active() {
         return;
     }

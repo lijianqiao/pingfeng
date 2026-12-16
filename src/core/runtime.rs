@@ -814,7 +814,7 @@ impl Runtime {
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
         self.shared.guard_active.store(true, Ordering::Release);
 
-        self.classifier.clear();
+        // 分类缓存不用清：按 (pid, 创建时间) 认，pid 被复用会自己发现
         // 上次没恢复成的（程序未响应）还藏着、还在日志里：并回待恢复列表
         self.hung_next = None;
         let hung = std::mem::take(&mut self.hung);

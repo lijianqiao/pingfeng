@@ -10,14 +10,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::core::PWSTR;
 
@@ -43,6 +44,35 @@ pub fn process_table() -> HashMap<u32, (u32, String)> {
         let _ = CloseHandle(snap);
     }
     map
+}
+
+/// 进程身份：pid 会被系统复用，加上进程创建时间才唯一（打磨方案 B6）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProcId {
+    pub pid: u32,
+    /// 进程创建时间（FILETIME，100 ns）；打不开的进程为 0（未知）
+    pub created: u64,
+}
+
+/// 进程创建时间（FILETIME，100 ns 单位）。打不开（已退出、权限不够）返回 0。约 10–20 µs。
+pub fn created_at(pid: u32) -> u64 {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return 0 };
+        let (mut c, mut e, mut k, mut u) =
+            (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let r = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
+        let _ = CloseHandle(h);
+        if r.is_err() {
+            return 0;
+        }
+        (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime)
+    }
+}
+
+/// 现在的时间（FILETIME，100 ns 单位），和进程创建时间可比。
+fn now_filetime() -> u64 {
+    let ft = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
+    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
 }
 
 /// 进程 exe 的完整路径（取程序图标用）。进程已退出或没权限就 None。
@@ -258,15 +288,77 @@ impl<'a> Family<'a> {
     }
 }
 
-/// 带缓存的分类器。每个线程自己持有一个，遇到新 pid 才拍进程快照。
+/// 缓存里的一项：分类结果、分类时这个 pid 对应的进程（创建时间）、上次确认的时刻。
+struct Cached {
+    info: Arc<ProcInfo>,
+    created: u64,
+    checked: std::time::Instant,
+}
+
+/// 命中缓存后多久才重新确认一次 pid 没被复用
+const RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 带缓存的分类器。每个线程自己持有一个。
+///
+/// 2026-12-17（v0.1.1，打磨方案 P1 / B6）：原来每个没见过的 pid 都要拍一次完整的进程快照（实测 6 ms），
+/// 每轮保护开始还要清空缓存，钩子回调里会排起长队。现在：
+/// - 保留最近一次快照表。没见过的 pid 如果在表里、而且进程创建时间早于拍表的时刻，直接用这张表分类；
+///   不在表里（新进程）才重拍。
+/// - 缓存按 (pid, 创建时间) 认：命中后超过 2 秒才重新看一次创建时间，pid 被复用就重新分类。
+///   所以换代时不用再清空缓存。
 pub struct Classifier {
     rules: Arc<Rules>,
-    cache: HashMap<u32, Arc<ProcInfo>>,
+    cache: HashMap<u32, Cached>,
+    /// 最近一次进程快照和拍的时刻（FILETIME）
+    table: HashMap<u32, (u32, String)>,
+    table_at: u64,
 }
 
 impl Classifier {
     pub fn new(rules: Arc<Rules>) -> Classifier {
-        Classifier { rules, cache: HashMap::new() }
+        Classifier { rules, cache: HashMap::new(), table: HashMap::new(), table_at: 0 }
+    }
+
+    /// 拍一张新的进程快照。
+    fn refresh_table(&mut self) {
+        self.table_at = now_filetime();
+        self.table = process_table();
+    }
+
+    /// 这个 pid 能不能用现有的快照表分类：在表里，且进程是在拍表之前创建的（不是复用了 pid 的新进程）。
+    fn table_has(&self, pid: u32, created: u64) -> bool {
+        self.table.contains_key(&pid) && (created == 0 || created <= self.table_at)
+    }
+
+    /// 缓存里的这一项还能不能用（pid 没被复用）。超过 2 秒没确认的看一次创建时间。
+    fn still_valid(&mut self, pid: u32) -> bool {
+        let Some(c) = self.cache.get_mut(&pid) else { return false };
+        if c.checked.elapsed() < RECHECK {
+            return true;
+        }
+        let now = created_at(pid);
+        if now != 0 && c.created != 0 && now != c.created {
+            return false;
+        }
+        c.checked = std::time::Instant::now();
+        true
+    }
+
+    /// 分类一批没缓存（或缓存失效）的 pid，必要时只重拍一次快照。
+    fn classify_missing(&mut self, pids: &[u32]) {
+        let created: Vec<(u32, u64)> = pids.iter().map(|&p| (p, created_at(p))).collect();
+        if created.iter().any(|&(p, c)| !self.table_has(p, c)) {
+            self.refresh_table();
+        }
+        let table = std::mem::take(&mut self.table);
+        {
+            let mut fam = Family::new(&self.rules, &table, &image_path);
+            for (p, c) in created {
+                let info = Arc::new(classify(&self.rules, p, &table, &mut fam));
+                self.cache.insert(p, Cached { info, created: c, checked: std::time::Instant::now() });
+            }
+        }
+        self.table = table;
     }
 
     /// 规则更新时替换规则并清空缓存。
@@ -275,7 +367,7 @@ impl Classifier {
         self.cache.clear();
     }
 
-    /// pid 会被系统复用，每轮保护开始时清一次。
+    /// 丢掉全部分类结果（规则或「整套」用到的安装文件夹可能变了）。快照表留着。
     pub fn clear(&mut self) {
         self.cache.clear();
     }
@@ -286,35 +378,34 @@ impl Classifier {
     }
 
     pub fn get(&mut self, pid: u32) -> Arc<ProcInfo> {
-        if let Some(v) = self.cache.get(&pid) {
-            return v.clone();
-        }
-        let table = process_table();
-        let mut fam = Family::new(&self.rules, &table, &image_path);
-        let info = Arc::new(classify(&self.rules, pid, &table, &mut fam));
-        self.cache.insert(pid, info.clone());
-        info
+        self.get_many(&[pid]).pop().unwrap_or_default()
     }
 
-    /// 一次快照把当前所有进程都分类好（开始保护时调，之后新会话来时直接查缓存）。
+    /// 一次把当前所有进程都分类好（开始静音时调，之后新会话来时直接查缓存）。
     pub fn prime(&mut self) {
-        let table = process_table();
-        let mut fam = Family::new(&self.rules, &table, &image_path);
-        for &p in table.keys() {
-            self.cache.entry(p).or_insert_with(|| Arc::new(classify(&self.rules, p, &table, &mut fam)));
-        }
+        self.refresh_table();
+        let pids: Vec<u32> = self.table.keys().copied().filter(|p| !self.cache.contains_key(p)).collect();
+        self.classify_missing(&pids);
     }
 
-    /// 一次快照分类多个 pid（批量枚举窗口、扫音频会话时用）。
+    /// 分类多个 pid：缓存有效的直接用，其余最多重拍一次快照（批量枚举窗口、扫音频会话时用）。
     pub fn get_many(&mut self, pids: &[u32]) -> Vec<Arc<ProcInfo>> {
-        if pids.iter().any(|p| !self.cache.contains_key(p)) {
-            let table = process_table();
-            let mut fam = Family::new(&self.rules, &table, &image_path);
-            for &p in pids {
-                self.cache.entry(p).or_insert_with(|| Arc::new(classify(&self.rules, p, &table, &mut fam)));
+        let mut missing: Vec<u32> = Vec::new();
+        for &p in pids {
+            if !self.still_valid(p) && !missing.contains(&p) {
+                missing.push(p);
             }
         }
-        pids.iter().map(|p| self.cache[p].clone()).collect()
+        if !missing.is_empty() {
+            self.classify_missing(&missing);
+        }
+        pids.iter().map(|p| self.cache.get(p).map(|c| c.info.clone()).unwrap_or_default()).collect()
+    }
+
+    /// 这个 pid 当前的进程身份。
+    #[allow(dead_code)] // 托盘、恢复日志以后也按它认
+    pub fn id_of(pid: u32) -> ProcId {
+        ProcId { pid, created: created_at(pid) }
     }
 }
 
@@ -509,6 +600,18 @@ mod tests {
         assert!(!install_dir_ok(&format!(r"{user}\Desktop"), &[]));
         assert!(install_dir_ok(&format!(r"{user}\Games\Foo"), &[]));
         assert!(!install_dir_ok(&user, &banned_dirs()));
+    }
+
+    /// 快照表复用：pid 在表里、且进程创建得比拍表早才能用；创建时间未知（0）按能用算。
+    #[test]
+    fn snapshot_reuse_rules() {
+        let mut c = Classifier::new(Arc::new(Rules::builtin()));
+        c.table = [(10, (1, "QQ.exe".to_string()))].into_iter().collect();
+        c.table_at = 1_000;
+        assert!(c.table_has(10, 500));
+        assert!(c.table_has(10, 0));
+        assert!(!c.table_has(10, 2_000), "拍表之后才创建的进程复用了这个 pid");
+        assert!(!c.table_has(11, 500), "新进程不在表里");
     }
 
     /// 屏风自己永远不算任何程序。
