@@ -57,7 +57,8 @@ impl FastGuard {
         info: Option<&ProcInfo>,
         event_time: u32,
     ) -> Option<Event> {
-        if !shared.guard_active() {
+        // 看门狗要求强制恢复时停手：它按恢复日志放出来的窗口不能又被藏回去
+        if !shared.guard_active() || crate::win::heartbeat::forced() {
             return None;
         }
         let raw = win::raw_of(hwnd);

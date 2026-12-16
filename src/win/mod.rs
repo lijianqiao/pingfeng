@@ -2,6 +2,7 @@
 
 pub mod app_info;
 pub mod autostart;
+pub mod heartbeat;
 pub mod idle;
 pub mod instance;
 pub mod process;

@@ -61,7 +61,35 @@ pub fn quit_running(timeout_ms: u32) -> QuitResult {
         let Some(p) = proc else { return QuitResult::Quit };
         let r = WaitForSingleObject(p, timeout_ms);
         let _ = CloseHandle(p);
-        if r == WAIT_OBJECT_0 { QuitResult::Quit } else { QuitResult::Timeout }
+        if r != WAIT_OBJECT_0 {
+            return QuitResult::Timeout;
+        }
+        // 主进程退了，它的看门狗随后自己退；等一下，免得安装包覆盖 exe 时文件还被占着
+        wait_other_instances(3_000);
+        QuitResult::Quit
+    }
+}
+
+/// 等同名的其它屏风进程（看门狗）退出，最多 timeout_ms。
+fn wait_other_instances(timeout_ms: u32) {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    let me = std::process::id();
+    let Some(name) = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+    else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+    for (pid, (_, exe)) in super::process::process_table() {
+        if pid == me || !exe.eq_ignore_ascii_case(&name) {
+            continue;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                let _ = WaitForSingleObject(h, left);
+                let _ = CloseHandle(h);
+            }
+        }
     }
 }
 

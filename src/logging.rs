@@ -28,11 +28,12 @@ impl FormatTime for LocalTime {
 }
 
 /// 返回的 guard 要一直持有到程序结束，否则文件日志会丢最后几行。
-pub fn init(dir: &Path, console: bool) -> anyhow::Result<WorkerGuard> {
+/// prefix：日志文件名前缀（主进程 pingfeng，看门狗 watchdog，两个进程不写同一个文件）。
+pub fn init(dir: &Path, console: bool, prefix: &str) -> anyhow::Result<WorkerGuard> {
     std::fs::create_dir_all(dir)?;
     let appender = Builder::new()
         .rotation(Rotation::DAILY)
-        .filename_prefix("pingfeng")
+        .filename_prefix(prefix)
         .filename_suffix("log")
         .max_log_files(7)
         .build(dir)?;

@@ -1,7 +1,8 @@
 //! 屏风入口：日志 → 单实例 → 按恢复日志补恢复 → 读配置 → 起线程 → 主线程消息循环 → 收尾。
 //!
 //! 线程：主线程（托盘、热键、界面）、core、音频、钩子、意图（鼠标），见 AGENTS.md「线程模型」。
-//! 参数：--recover 只按恢复日志恢复一次然后退出；--console 开一个控制台看日志。
+//! 参数：--recover 只按恢复日志恢复一次然后退出；--console 开一个控制台看日志；--quit 让正在运行的屏风退出；
+//! --watchdog <pid> 是主进程自己拉起看门狗时用的（见 watchdog.rs）。
 //! v0.3 起是 Windows 子系统程序，不弹控制台（控制台会出现在共享画面里）。
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -19,6 +20,8 @@ mod restorer;
 mod store;
 #[cfg(windows)]
 mod ui;
+#[cfg(windows)]
+mod watchdog;
 #[cfg(windows)]
 mod win;
 
@@ -56,7 +59,17 @@ fn run() -> anyhow::Result<()> {
             let _ = windows::Win32::System::Console::AllocConsole();
         }
     }
-    let _log_guard = logging::init(&paths::logs_dir(), console)?;
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--watchdog") {
+        let _log_guard = logging::init(&paths::logs_dir(), false, "watchdog")?;
+        let pid: u32 =
+            args.get(i + 1).and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!("--watchdog 缺主进程 pid"))?;
+        if let Err(e) = watchdog::run(pid) {
+            tracing::error!("看门狗出错退出：{e:#}");
+        }
+        return Ok(());
+    }
+    let _log_guard = logging::init(&paths::logs_dir(), console, "pingfeng")?;
     let recover_only = std::env::args().any(|a| a == "--recover");
     if std::env::args().any(|a| a == "--quit") {
         // 安装包覆盖安装、卸载前用：让正在运行的屏风先恢复全部再退出
@@ -116,6 +129,14 @@ fn run() -> anyhow::Result<()> {
         tracing::warn!("设置开机启动失败：{e}");
     }
     let shared = core::Shared::new(rules, &config);
+    // 心跳块先建好，再拉起看门狗
+    match win::heartbeat::Heartbeat::create(std::process::id()) {
+        Ok(hb) => {
+            win::heartbeat::install(hb);
+            watchdog::spawn_for_self();
+        }
+        Err(e) => tracing::warn!("建心跳块失败，这次没有看门狗：{e}"),
+    }
 
     let ui_hwnd = ui::create_window()?;
     let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
@@ -155,6 +176,8 @@ fn run() -> anyhow::Result<()> {
     let _ = hook.join();
     let _ = intent.join();
     let _ = audio.join();
+    // 恢复全部做完了：告诉看门狗这是正常退出
+    win::heartbeat::set_clean_exit();
     tracing::info!("屏风已退出");
     Ok(())
 }

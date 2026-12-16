@@ -73,6 +73,8 @@ struct UiState {
     taskbar_created: u32,
     /// pingfeng.exe --quit 发来的专用退出消息（RegisterWindowMessage）
     quit_msg: u32,
+    /// 看门狗发来的强制恢复消息
+    force_msg: u32,
     /// 共享保护中收到 WM_CLOSE：等共享结束再退出
     close_pending: bool,
     /// 老板键现在注册着
@@ -214,6 +216,7 @@ pub fn run(
     tray.add(false, &tip(&snap));
     let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let quit_msg = unsafe { RegisterWindowMessageW(crate::win::instance::QUIT_MSG) };
+    let force_msg = unsafe { RegisterWindowMessageW(crate::watchdog::FORCE_RELEASE_MSG) };
     STATE.with(|c| {
         *c.borrow_mut() = Some(UiState {
             hwnd,
@@ -226,6 +229,7 @@ pub fn run(
             tray,
             taskbar_created,
             quit_msg,
+            force_msg,
             close_pending: false,
             hotkey_on,
             recording: false,
@@ -532,6 +536,12 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         m if m >= 0xC000 && with_state(|st| st.quit_msg == m).unwrap_or(false) => {
             tracing::info!("收到 --quit 退出请求");
             unsafe { PostQuitMessage(0) };
+            Some(LRESULT(0))
+        }
+        // 看门狗：应急热键或主进程卡住后，要求强制结束保护
+        m if m >= 0xC000 && with_state(|st| st.force_msg == m).unwrap_or(false) => {
+            tracing::warn!("看门狗要求强制恢复");
+            send_input(Input::ForceRelease);
             Some(LRESULT(0))
         }
         m if m >= 0xC000 && with_state(|st| st.taskbar_created == m).unwrap_or(false) => {

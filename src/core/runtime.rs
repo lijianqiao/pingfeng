@@ -110,7 +110,12 @@ pub struct Runtime {
     hung_next: Option<u64>,
     /// 共享保护中按老板键的时刻（逃生口：3 秒内连按 3 次强制恢复）
     locked_presses: Vec<u64>,
+    /// 下一次给看门狗跳心跳的时刻（now_ms）
+    beat_next: u64,
 }
+
+/// 多久给看门狗跳一次心跳
+const BEAT_MS: u64 = 1_000;
 
 /// 逃生口：多少毫秒内连按几次老板键
 const ESCAPE_WINDOW_MS: u64 = 3_000;
@@ -169,6 +174,7 @@ impl Runtime {
             hung: Vec::new(),
             hung_next: None,
             locked_presses: Vec::new(),
+            beat_next: 0,
         })
     }
 
@@ -200,12 +206,19 @@ impl Runtime {
     /// 最近的定时器：状态机的、离开计时的、再藏托盘图标的。
     fn next_deadline(&self) -> Option<u64> {
         let away = self.config.triggers.away.then_some(self.away_next);
-        [self.machine.next_deadline(), away, self.tray_next, self.hung_next].into_iter().flatten().min()
+        [self.machine.next_deadline(), away, self.tray_next, self.hung_next, Some(self.beat_next)]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// 离开电脑：到点就清场（只清场，不恢复）。保护中到点再藏一遍托盘图标。
     fn poll_triggers(&mut self) {
         let now = win::now_ms();
+        if now >= self.beat_next {
+            win::heartbeat::beat(now);
+            self.beat_next = now + BEAT_MS;
+        }
         if self.hung_next.is_some_and(|t| now >= t) {
             self.retry_hung();
         }
@@ -366,6 +379,7 @@ impl Runtime {
         } else if input == Input::ToggleClear && self.machine.game() {
             tracing::info!("游戏模式中，清场 / 恢复不起作用");
         }
+        let forced = input == Input::ForceRelease;
         for out in self.machine.handle(input, now) {
             match out {
                 Output::Protect { silent } => self.protect(silent),
@@ -379,6 +393,10 @@ impl Runtime {
                 Output::WarnTimedOut => tracing::info!("预警后没等到共享开始，撤销清场（记一次误触发）"),
                 Output::ModeChanged { from, to } => tracing::info!("状态：{} → {}", from.label(), to.label()),
             }
+        }
+        if forced {
+            // 强制恢复做完了（看门狗的应急热键或逃生口）：快路径可以照常工作了
+            win::heartbeat::clear_forced();
         }
         // 放行只在共享中（已清场时不放行）
         self.shared.allow_release.store(self.machine.share_like(win::now_ms()), Ordering::Release);
