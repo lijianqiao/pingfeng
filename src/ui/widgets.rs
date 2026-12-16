@@ -7,6 +7,7 @@
 //! - 侧栏导航项（draw_nav_item，40px，选中态左竖条 + 薄荷浅底，S3 用）
 //! - 胶囊标签（draw_pill，带删除叉号，S3 关键词用）
 //! - 勾选框（draw_checkbox，S2「游戏模式」、S3「整套」用）
+//! - 分段按钮（draw_segmented，S3 触发方式用）
 //! - 键帽（draw_keycaps / measure_keycaps，S3 触发方式 / S6 用）
 //! - 步骤点（draw_step_dots，S6 首次引导用）
 //! - 滚动区（ScrollView，滚轮 + 右侧细滚动条，S3 / S6 用）
@@ -215,6 +216,55 @@ pub fn draw_pill(rt: &ID2D1RenderTarget, g: &Gfx, r: R, text: &str, close_hover:
     }
     g.stroke_icon(rt, &icons::CLOSE, (close_r.x + 8.0, close_r.y + 8.0), 10.0, theme::BRAND_INK, 2.2);
     close_r
+}
+
+/// 分段按钮（胶囊式单选，S3 触发方式「哪个角」「离开多久」用）。返回每一段的矩形（从 x 起往右排）。
+pub const SEG_H: f32 = 32.0;
+
+pub fn layout_segmented(g: &Gfx, options: &[&str], x: f32, center_y: f32) -> Vec<R> {
+    let mut x = x + 3.0;
+    let y = center_y - (SEG_H - 6.0) / 2.0;
+    let mut rects = Vec::with_capacity(options.len());
+    for opt in options {
+        let tw = g.text(opt, 12.0, theme::W_SEMIBOLD, 0.0).map_or(40.0, |t| t.w);
+        let w = (tw + 20.0).max(44.0);
+        rects.push(R::new(x, y, w, SEG_H - 6.0));
+        x += w;
+    }
+    rects
+}
+
+/// disabled：所属开关关着，整组变灰（还能点，选了也存着）
+pub fn draw_segmented(
+    rt: &ID2D1RenderTarget,
+    g: &Gfx,
+    options: &[&str],
+    rects: &[R],
+    selected: usize,
+    hover: Option<usize>,
+    disabled: bool,
+) {
+    let (Some(first), Some(last)) = (rects.first(), rects.last()) else { return };
+    let track = R::new(first.x - 3.0, first.y - 3.0, last.right() - first.x + 6.0, SEG_H);
+    gfx::fill_rrect(rt, track, 8.0, gfx::rgb(theme::PAGE));
+    for (i, (opt, &r)) in options.iter().zip(rects).enumerate() {
+        let is_sel = i == selected;
+        if is_sel {
+            gfx::fill_rrect(rt, r, 6.0, gfx::rgb(theme::CARD));
+            gfx::stroke_rrect(rt, r.inflate(-0.5), 5.5, 1.0, gfx::rgb(theme::LINE));
+        } else if hover == Some(i) {
+            gfx::fill_rrect(rt, r, 6.0, gfx::rgba(theme::TEXT1, 0.05));
+        }
+        let (fg, fw) = match (is_sel, disabled) {
+            (true, false) => (theme::BRAND_INK, theme::W_SEMIBOLD),
+            (true, true) => (theme::TEXT2, theme::W_SEMIBOLD),
+            (false, false) => (theme::TEXT2, theme::W_REGULAR),
+            (false, true) => (theme::TEXT3, theme::W_REGULAR),
+        };
+        if let Ok(t) = g.text(opt, 12.0, fw, 0.0) {
+            gfx::draw_text(rt, &t, r.x + (r.w - t.w) / 2.0, r.y + (r.h - t.h) / 2.0, fg);
+        }
+    }
 }
 
 /// 键帽（S3 触发方式、S6 用）：把 "Ctrl+Alt+H" 按 "+" 拆成多枚立体键帽，右对齐或居中。

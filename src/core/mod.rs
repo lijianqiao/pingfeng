@@ -1,5 +1,6 @@
 //! core：状态机 + core 线程 + 线程间共享状态。
 
+pub mod away;
 pub mod machine;
 #[cfg(windows)]
 pub mod runtime;
@@ -30,6 +31,10 @@ pub struct Shared {
     pub allow_release: AtomicBool,
     /// 本轮清场藏起所有浏览器窗口（老板键清场且开了「藏全部浏览器」）
     pub all_browsers: AtomicBool,
+    /// 清场前暂停正在播放的音视频（音频线程读）
+    pub pause_media: AtomicBool,
+    /// 双击鼠标中键清场 / 恢复（意图线程读）
+    pub middle_double: AtomicBool,
     /// 规则快照（黑名单改动时由 core 替换；热路径靠 rules_gen 判断是否需要克隆新 Arc）
     rules: RwLock<Arc<Rules>>,
     /// 规则代次号：每次黑名单更新加一，钩子和音频线程据此刷新本地缓存
@@ -50,6 +55,8 @@ impl Shared {
             strict: AtomicBool::new(false),
             allow_release: AtomicBool::new(false),
             all_browsers: AtomicBool::new(false),
+            pause_media: AtomicBool::new(true),
+            middle_double: AtomicBool::new(false),
             rules: RwLock::new(Arc::new(rules)),
             rules_gen: AtomicU64::new(0),
             shell_classes,
@@ -81,6 +88,12 @@ impl Shared {
         self.hide_popups.store(c.features.mute_notifications, Ordering::Release);
         self.mute_apps.store(c.features.mute_apps, Ordering::Release);
         self.strict.store(c.strict_mode, Ordering::Release);
+        self.pause_media.store(c.features.pause_media, Ordering::Release);
+        self.middle_double.store(c.triggers.middle_double, Ordering::Release);
+    }
+
+    pub fn pause_media(&self) -> bool {
+        self.pause_media.load(Ordering::Acquire)
     }
 
     pub fn guard_active(&self) -> bool {
@@ -123,6 +136,8 @@ pub enum Event {
     Config(Box<Config>),
     /// 托盘右键菜单 / 弹窗「窗口找回」
     Recover,
+    /// 意图线程：双击了鼠标中键（同老板键）
+    MiddleDouble,
     /// 退出：恢复全部后结束
     Quit,
 }

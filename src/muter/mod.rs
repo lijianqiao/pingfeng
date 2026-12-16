@@ -33,6 +33,8 @@ use windows::Win32::System::Com::{
 use windows::core::{GUID, Interface, PWSTR, Ref};
 use windows_core::implement;
 
+pub mod media;
+
 use crate::core::{AudioCmd, Event, Shared};
 use crate::store::journal::{AudioRecord, Entry, Journal};
 use crate::win::process::Classifier;
@@ -213,6 +215,8 @@ struct Muter {
     events: Sender<Event>,
     /// 上次报给 core 的本轮静音程序数
     reported: usize,
+    /// 暂停播放（本轮暂停了哪些）
+    media: media::Media,
 }
 
 impl Muter {
@@ -396,6 +400,13 @@ impl Muter {
             match cmd {
                 Some(Some(AudioCmd::Mute)) => {
                     if !self.active {
+                        // 先暂停正在播放的，再静音（系统设计「静音与暂停播放」）
+                        if self.shared.pause_media() {
+                            let paused = self.media.pause_all();
+                            if !paused.is_empty() {
+                                tracing::info!("已暂停 {} 个正在播放的媒体：{}", paused.len(), paused.join("、"));
+                            }
+                        }
                         self.active = true;
                         self.sync_rules();
                         self.classifier.clear();
@@ -417,6 +428,8 @@ impl Muter {
                     self.active = false;
                     self.reported = 0;
                     let _ = self.events.send(Event::AudioRestored { unmuted });
+                    // 最后继续播放（只让被我们暂停的继续）
+                    self.media.resume();
                 }
                 None => {
                     self.mute_new();
@@ -425,6 +438,7 @@ impl Muter {
                 Some(Some(AudioCmd::Quit)) | Some(None) => {
                     if self.active {
                         self.unmute_all();
+                        self.media.resume();
                     }
                     break;
                 }
@@ -473,6 +487,7 @@ pub fn spawn(
             new_tx,
             events: tx,
             reported: 0,
+            media: media::Media::default(),
         };
         m.run(rx, new_rx);
         drop(m);

@@ -70,6 +70,8 @@ pub(super) enum HitTarget {
     ShareAuto,
     ToggleMeeting(String),
     Autostart,
+    MiddleDouble,
+    Away,
 }
 
 pub(super) struct View<'a> {
@@ -389,6 +391,40 @@ pub(super) fn paint_window(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>) ->
                 let kw = widgets::measure_keycaps(g, &combo, false);
                 widgets::draw_keycaps(rt, g, &combo, r.right() - 16.0 - kw, r.y + (r.h - KEYCAP_H) / 2.0, false, false);
                 y += LIST_ROW_H + 8.0;
+
+                // 另外几种触发方式（默认都关；哪个角、离开多久在设置里改）
+                let t = &v.config.triggers;
+                let away_sub = format!("{} 分钟没碰键盘鼠标就清场", t.away_ms() / 60_000);
+                let lines = [
+                    (
+                        &icons::MOUSE,
+                        "双击鼠标中键",
+                        "同老板键：清场 / 恢复",
+                        t.middle_double,
+                        "ob:middle",
+                        HitTarget::MiddleDouble,
+                    ),
+                    (&icons::CLOCK, "离开电脑", away_sub.as_str(), t.away, "ob:away", HitTarget::Away),
+                ];
+                for (icon, label, sub, on, id, target) in lines {
+                    let r = R::new(x, y, w, LIST_ROW_H);
+                    widgets::draw_list_row(rt, r, None, v.hover.as_ref() == Some(&target));
+                    g.stroke_icon(rt, icon, (r.x + 16.0, r.y + (r.h - 20.0) / 2.0), 20.0, theme::TEXT2, 1.8);
+                    if let (Ok(t), Ok(s)) =
+                        (g.text(label, 14.0, theme::W_REGULAR, 0.0), g.text(sub, 12.0, theme::W_REGULAR, 0.0))
+                    {
+                        let th = t.h + 2.0 + s.h;
+                        let ty = r.y + (r.h - th) / 2.0;
+                        gfx::draw_text(rt, &t, r.x + 52.0, ty, theme::TEXT1);
+                        gfx::draw_text(rt, &s, r.x + 52.0, ty + t.h + 2.0, theme::TEXT3);
+                    }
+                    let tr = R::new(r.right() - 16.0 - TOGGLE_W, r.y + (r.h - TOGGLE_H) / 2.0, TOGGLE_W, TOGGLE_H);
+                    let (prog, started) = v.toggles.sync(id, on, v.now);
+                    animating |= started;
+                    widgets::draw_toggle(rt, tr, prog);
+                    body_hits.push((r, target));
+                    y += LIST_ROW_H + 8.0;
+                }
 
                 // 共享屏幕时自动清场（总开关）
                 let share = v.config.triggers.share_auto;
@@ -789,6 +825,15 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                         }
                         HitTarget::ShareAuto => {
                             st.config.triggers.share_auto = !st.config.triggers.share_auto;
+                            actions.push(Action::CommitConfig(Box::new(st.config.clone())));
+                            actions.push(Action::Invalidate);
+                        }
+                        h @ (HitTarget::MiddleDouble | HitTarget::Away) => {
+                            let t = &mut st.config.triggers;
+                            match h {
+                                HitTarget::MiddleDouble => t.middle_double = !t.middle_double,
+                                _ => t.away = !t.away,
+                            }
                             actions.push(Action::CommitConfig(Box::new(st.config.clone())));
                             actions.push(Action::Invalidate);
                         }

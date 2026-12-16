@@ -109,6 +109,7 @@ fn ui_preview() {
         family: true,
     });
     s3_cfg.keywords = vec!["招聘".into(), "工资".into()];
+    s3_cfg.triggers.middle_double = true;
     s3_cfg.switch_to = Some(SwitchTo {
         name: "资源管理器".into(),
         exe: "explorer.exe".into(),
@@ -122,12 +123,16 @@ fn ui_preview() {
         ("settings-black-add", settings_pages::Tab::Blacklist, true),
         ("settings-kw", settings_pages::Tab::Keywords, false),
         ("settings-trig", settings_pages::Tab::Triggers, false),
+        ("settings-trig-2", settings_pages::Tab::Triggers, false),
         ("settings-about", settings_pages::Tab::About, false),
     ];
     let idle = snap(Mode::Idle, false);
     for (name, tab, add_open) in s3_tabs {
         let mut toggles = widgets::ToggleAnims::default();
         let mut scroll = widgets::ScrollView::default();
+        if name == "settings-trig-2" {
+            scroll.offset = 380.0;
+        }
         let elev = vec!["custom:notepad.exe".to_string()];
         let (w, h, px) = gfx::offscreen(&g, settings_pages::WIN_W, settings_pages::WIN_H, 192.0, |dc| {
             let mut v = settings_pages::View {

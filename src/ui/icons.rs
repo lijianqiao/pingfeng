@@ -76,6 +76,10 @@ icon!(
 icon!(ARROW_RIGHT, Path("M5 12h14M13 6l6 6-6 6"));
 // 勾选框里的勾
 icon!(TICK, Path("M5 12.5l4.5 4.5L19 7.5"));
+// S3 触发方式：双击中键、离开电脑；S3 概览：暂停正在播放的音视频
+icon!(MOUSE, Rect(6.0, 3.0, 12.0, 18.0, 6.0), Path("M12 7v4"));
+icon!(CLOCK, Circle(12.0, 12.0, 9.0), Path("M12 7v5l3 2"));
+icon!(PAUSE, Path("M7 5h3v14H7zM14 5h3v14h-3z"));
 
 /// 单测用：所有 path，保证都能解析
 #[cfg(test)]
@@ -113,6 +117,9 @@ pub const ALL_PATHS: &[&str] = &[
     "M17.3 5H6.7a4 4 0 0 0-4 3.6l-.9 7.2a2.5 2.5 0 0 0 2.5 2.7c.9 0 1.5-.4 2-1L8 15h8l1.7 2.5c.5.6 1.1 1 2 1a2.5 2.5 0 0 0 2.5-2.7l-.9-7.2a4 4 0 0 0-4-3.6z",
     "M5 12h14M13 6l6 6-6 6",
     "M5 12.5l4.5 4.5L19 7.5",
+    "M12 7v4",
+    "M12 7v5l3 2",
+    "M7 5h3v14H7zM14 5h3v14h-3z",
 ];
 
 #[cfg(test)]
@@ -152,6 +159,9 @@ mod tests {
             &GAMEPAD,
             &ARROW_RIGHT,
             &TICK,
+            &MOUSE,
+            &CLOCK,
+            &PAUSE,
         ];
         for icon in all {
             for p in icon.parts {

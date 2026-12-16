@@ -862,6 +862,10 @@ fn on_click(st: &mut State, target: HitTarget, actions: &mut Vec<Action>) {
             st.config.features.mute_apps = !st.config.features.mute_apps;
             commit(st, actions);
         }
+        HitTarget::FeatMedia => {
+            st.config.features.pause_media = !st.config.features.pause_media;
+            commit(st, actions);
+        }
         HitTarget::Autostart => {
             st.config.autostart = !st.config.autostart;
             commit(st, actions);
@@ -944,6 +948,20 @@ fn on_click(st: &mut State, target: HitTarget, actions: &mut Vec<Action>) {
         HitTarget::ShareAuto => {
             st.config.triggers.share_auto = !st.config.triggers.share_auto;
             commit(st, actions);
+        }
+        HitTarget::MiddleDouble => {
+            st.config.triggers.middle_double = !st.config.triggers.middle_double;
+            commit(st, actions);
+        }
+        HitTarget::Away => {
+            st.config.triggers.away = !st.config.triggers.away;
+            commit(st, actions);
+        }
+        HitTarget::AwayMinutes(m) => {
+            if st.config.triggers.away_minutes != m {
+                st.config.triggers.away_minutes = m;
+                commit(st, actions);
+            }
         }
         HitTarget::ToggleMeeting(id) => {
             let cur = st.config.meeting_enabled(&id);

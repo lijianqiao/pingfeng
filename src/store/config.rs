@@ -32,7 +32,7 @@ pub struct Config {
     /// 用户自己加的程序
     pub custom_apps: Vec<CustomApp>,
     pub keywords: Vec<String>,
-    /// 老板键、双击中键、角落、离开清场时藏起所有浏览器窗口（共享触发的清场仍只按关键词）
+    /// 老板键、双击中键、离开清场时藏起所有浏览器窗口（共享触发的清场仍只按关键词）
     pub hide_all_browsers: bool,
     /// 清场后切到哪个程序（exe 名），None = 不切
     pub switch_to: Option<SwitchTo>,
@@ -54,11 +54,13 @@ pub struct Features {
     pub mute_notifications: bool,
     /// 托盘「声音」：静音名单程序
     pub mute_apps: bool,
+    /// 清场前暂停正在播放的音视频，恢复时只让被暂停的继续播放
+    pub pause_media: bool,
 }
 
 impl Default for Features {
     fn default() -> Self {
-        Features { hide_desktop_icons: true, mute_notifications: true, mute_apps: true }
+        Features { hide_desktop_icons: true, mute_notifications: true, mute_apps: true, pause_media: true }
     }
 }
 
@@ -67,11 +69,28 @@ impl Default for Features {
 pub struct Triggers {
     /// 共享屏幕时自动清场（总开关，下面还有各会议软件的开关）
     pub share_auto: bool,
+    /// 双击鼠标中键：同老板键，清场 / 恢复
+    pub middle_double: bool,
+    /// 离开电脑一段时间：只清场
+    pub away: bool,
+    /// 离开多少分钟算离开：1 / 3 / 5 / 10 / 15 / 30
+    pub away_minutes: u32,
 }
 
 impl Default for Triggers {
     fn default() -> Self {
-        Triggers { share_auto: true }
+        Triggers { share_auto: true, middle_double: false, away: false, away_minutes: 5 }
+    }
+}
+
+/// 离开时间可选的分钟数（系统设计「触发方式 · 离开电脑一段时间」）
+pub const AWAY_MINUTES: [u32; 6] = [1, 3, 5, 10, 15, 30];
+
+impl Triggers {
+    /// 离开多少毫秒触发；手改成不在可选范围里的按最近的可选值算
+    pub fn away_ms(&self) -> u64 {
+        let m = AWAY_MINUTES.iter().copied().min_by_key(|m| m.abs_diff(self.away_minutes)).unwrap_or(5);
+        m as u64 * 60_000
     }
 }
 
@@ -314,6 +333,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn away_minutes_snap_to_choices() {
+        let mut t = Triggers { away_minutes: 4, ..Default::default() };
+        assert_eq!(t.away_ms(), 180_000);
+        t.away_minutes = 0;
+        assert_eq!(t.away_ms(), 60_000);
+        t.away_minutes = 99;
+        assert_eq!(t.away_ms(), 1_800_000);
+    }
+
+    #[test]
     fn default_roundtrip_and_partial_file() {
         let c = Config::default();
         let text = serde_json::to_string(&c).unwrap();
@@ -325,12 +354,15 @@ mod tests {
         assert_eq!(c.hotkeys.toggle_clear, "Ctrl+Alt+H");
         assert_eq!(c.keywords.len(), 9);
         assert!(c.triggers.share_auto);
+        assert!(!c.triggers.middle_double && !c.triggers.away, "新触发方式默认都关");
+        assert_eq!(c.triggers.away_ms(), 300_000);
+        assert!(c.features.pause_media, "暂停播放默认开");
         // 旧版本的战报、提示、暂停热键字段：读到就忽略，保存时去掉
         let old = r#"{"popups":{"monitor":"primary"},"features":{"postMeetingReport":false,"wholeScreenTip":true},"hotkeys":{"toggleClear":"Ctrl+Alt+J","pause":"Ctrl+Alt+P"}}"#;
         let c: Config = serde_json::from_str(old).unwrap();
         assert_eq!(c.hotkeys.toggle_clear, "Ctrl+Alt+J");
         let saved = serde_json::to_string(&c).unwrap();
-        assert!(!saved.contains("popups") && !saved.contains("pause") && !saved.contains("postMeetingReport"));
+        assert!(!saved.contains("popups") && !saved.contains("\"pause\"") && !saved.contains("postMeetingReport"));
         // 旧版本自己加的程序没有 path / family：默认整套一起藏
         let c: Config = serde_json::from_str(r#"{"customApps":[{"name":"记事本","exe":"notepad.exe"}]}"#).unwrap();
         assert!(c.custom_apps[0].family && c.custom_apps[0].enabled && c.custom_apps[0].path.is_empty());

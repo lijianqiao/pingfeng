@@ -14,7 +14,7 @@ use super::icons::{self, Icon};
 use super::widgets::{self, KEYCAP_H, LIST_ROW_H, NAV_ITEM_H, PILL_H, ScrollView, TOGGLE_H, TOGGLE_W, ToggleAnims};
 use crate::core::Snapshot;
 use crate::core::machine::Mode;
-use crate::store::config::{Config, Hotkey};
+use crate::store::config::{AWAY_MINUTES, Config, Hotkey};
 use crate::store::rules::Rules;
 
 pub const WIN_W: f32 = 820.0;
@@ -38,6 +38,7 @@ pub enum HitTarget {
     // 概览页开关
     FeatNotif,
     FeatAudio,
+    FeatMedia,
     FeatIcons,
     Autostart,
     /// 「清场后切到」：打开窗口选择框
@@ -57,6 +58,9 @@ pub enum HitTarget {
     StartKeywordInput,
     // 触发方式
     RecordHotkey,
+    MiddleDouble,
+    Away,
+    AwayMinutes(u32),
     ShareAuto,
     ToggleMeeting(String),
     // 关于
@@ -399,6 +403,10 @@ fn paint_home(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut PageCtx
             HitTarget::FeatNotif,
         ),
         (row("home:audio", &icons::MUTE, "静音名单程序", None, f.mute_apps), HitTarget::FeatAudio),
+        (
+            row("home:media", &icons::PAUSE, "暂停正在播放的音视频", Some("恢复时只让被暂停的继续播放"), f.pause_media),
+            HitTarget::FeatMedia,
+        ),
         (row("home:icons", &icons::MONITOR, "隐藏桌面图标", None, f.hide_desktop_icons), HitTarget::FeatIcons),
         (row("home:boot", &icons::POWER, "开机启动", None, v.config.autostart), HitTarget::Autostart),
     ];
@@ -764,10 +772,47 @@ fn paint_triggers(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut Pag
             "请按下带修饰键的新组合（Ctrl / Alt / Shift / Win + 字母、数字或 F1–F24），按 Esc 取消。",
         );
     }
+    let t = &v.config.triggers;
+    let r = R::new(x, y, w, 64.0);
+    let row = ToggleRow {
+        icon: Some(&icons::MOUSE),
+        label: "双击鼠标中键",
+        sub: Some("同老板键：清场 / 恢复"),
+        on: t.middle_double,
+        id: "trig:middle",
+        disabled: false,
+    };
+    toggle_row(rt, g, v, p.animating, r, row, &HitTarget::MiddleDouble);
+    p.hits.push((r, HitTarget::MiddleDouble));
+    y += 64.0 + 8.0;
+    y = draw_note(rt, g, x, y, w, "不少游戏会用到中键，玩游戏时容易误触，可以在托盘右键菜单打开游戏模式。");
     y += 10.0;
 
     // 分组二：自动清场
     y = draw_section(rt, g, x, y, "自动清场");
+    let t = v.config.triggers.clone();
+    let r = R::new(x, y, w, 64.0);
+    let row = ToggleRow {
+        icon: Some(&icons::CLOCK),
+        label: "离开电脑",
+        sub: Some("一段时间没碰键盘鼠标就清场"),
+        on: t.away,
+        id: "trig:away",
+        disabled: false,
+    };
+    toggle_row(rt, g, v, p.animating, r, row, &HitTarget::Away);
+    p.hits.push((r, HitTarget::Away));
+    y += 64.0 + 8.0;
+    let minutes: Vec<String> = AWAY_MINUTES.iter().map(|m| format!("{m} 分钟")).collect();
+    let labels: Vec<&str> = minutes.iter().map(|s| s.as_str()).collect();
+    let cur = t.away_ms() / 60_000;
+    let sel = AWAY_MINUTES.iter().position(|&m| m as u64 == cur).unwrap_or(2);
+    let targets: Vec<HitTarget> = AWAY_MINUTES.iter().map(|&m| HitTarget::AwayMinutes(m)).collect();
+    let choice =
+        Choice { label: "多久算离开", options: &labels, selected: sel, targets: &targets, enabled: t.away };
+    y = choice_row(rt, g, v, p, R::new(x + 24.0, y, w - 24.0, 52.0), choice);
+    y = draw_note(rt, g, x, y, w, "全屏或正在播放音视频时不算离开。");
+    y += 6.0;
     let r = R::new(x, y, w, 64.0);
     let share = v.config.triggers.share_auto;
     let row = ToggleRow {
@@ -826,7 +871,39 @@ fn paint_triggers(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut Pag
         }
         y += LIST_ROW_H + 8.0;
     }
-    y
+    y += 4.0;
+    draw_note(rt, g, x, y, w, "离开只清场，回来请按老板键恢复。")
+}
+
+/// 开关下面缩进的一行单选（「哪个角」「多久算离开」）
+struct Choice<'a> {
+    label: &'a str,
+    options: &'a [&'a str],
+    selected: usize,
+    /// 每一段点下去的命中目标
+    targets: &'a [HitTarget],
+    /// 所属开关开着；关着时整行变灰、不能点
+    enabled: bool,
+}
+
+fn choice_row(rt: &ID2D1RenderTarget, g: &Gfx, v: &View<'_>, p: &mut PageCtx<'_>, r: R, c: Choice<'_>) -> f32 {
+    let Choice { label, options, selected, targets, enabled } = c;
+    widgets::draw_list_row(rt, r, None, false);
+    if let Ok(t) = g.text(label, 14.0, theme::W_REGULAR, 0.0) {
+        let c = if enabled { theme::TEXT1 } else { theme::DISABLED };
+        gfx::draw_text(rt, &t, r.x + 16.0, r.y + (r.h - t.h) / 2.0, c);
+    }
+    let rects = widgets::layout_segmented(g, options, 0.0, r.y + r.h / 2.0);
+    let total = rects.last().map_or(0.0, |l| l.right() + 3.0);
+    let rects: Vec<R> = rects.into_iter().map(|s| s.offset(r.right() - 16.0 - total, 0.0)).collect();
+    let hover = if enabled { targets.iter().position(|t| v.hover.as_ref() == Some(t)) } else { None };
+    widgets::draw_segmented(rt, g, options, &rects, selected, hover, !enabled);
+    if enabled {
+        for (sr, t) in rects.into_iter().zip(targets) {
+            p.hits.push((sr, t.clone()));
+        }
+    }
+    r.bottom() + 8.0
 }
 
 fn paint_about(rt: &ID2D1RenderTarget, g: &Gfx, v: &View<'_>, p: &mut PageCtx<'_>) -> f32 {

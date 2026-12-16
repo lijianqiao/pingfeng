@@ -55,8 +55,10 @@ pub enum Input {
     ShareStart { app: String },
     /// 共享结束（边框隐藏或销毁）
     ShareEnd { app: String },
-    /// 老板键 / 托盘「立即清场」：待命 ↔ 已清场；共享中正在保护时无效，「未清场」时只能清场
+    /// 老板键 / 双击中键 / 托盘「立即清场」：待命 ↔ 已清场；共享中正在保护时无效，「未清场」时只能清场
     ToggleClear,
+    /// 离开电脑：只清场，不恢复；已在保护中不做任何事
+    Clear,
     /// 托盘「游戏模式」勾上 / 去掉
     SetGameMode(bool),
     /// 不自动清场的会议软件（只影响之后开始的共享）
@@ -243,6 +245,11 @@ impl Machine {
                 }
                 // 共享中正在保护：无效，避免误恢复
             }
+            Input::Clear => {
+                if !self.game && !self.protecting {
+                    self.manual = true;
+                }
+            }
             Input::SetGameMode(on) => {
                 if on && !self.game && !self.clear_locked(now) {
                     // 打开游戏模式：正在清场就完整恢复，丢掉预警和缓冲；共享照样记着
@@ -389,6 +396,34 @@ mod tests {
         assert_eq!(s.mode(), Mode::Manual, "共享结束后按已清场处理");
         assert!(s.protecting());
         assert!(has(&s.handle(Input::ToggleClear, 50), &BY_KEY));
+    }
+
+    #[test]
+    fn away_only_clears() {
+        let mut s = m();
+        let o = s.handle(Input::Clear, 0);
+        assert!(has(&o, &Output::Protect { silent: false }), "待命时清场，按老板键清场处理（会切程序）");
+        assert_eq!(s.mode(), Mode::Manual);
+        assert!(s.handle(Input::Clear, 10).is_empty(), "已清场时再触发不做任何事，也不恢复");
+        assert!(s.protecting());
+        // 共享中正在保护：不做任何事
+        let mut s = m();
+        s.handle(warn(), 0);
+        s.handle(start(), 100);
+        assert!(s.handle(Input::Clear, 200).is_empty());
+        s.handle(end(), 300);
+        s.handle(Input::Tick, 1_000);
+        assert_eq!(s.mode(), Mode::Idle, "离开没有把共享的保护变成已清场");
+        // 「未清场」：清场
+        let mut s = m();
+        s.handle(Input::SetDisabledMeetings(["feishu".to_string()].into()), 0);
+        s.handle(start(), 10);
+        assert!(has(&s.handle(Input::Clear, 20), &Output::Protect { silent: true }));
+        // 游戏模式：不处理
+        let mut s = m();
+        s.handle(Input::SetGameMode(true), 0);
+        assert!(s.handle(Input::Clear, 10).is_empty());
+        assert!(!s.protecting());
     }
 
     #[test]

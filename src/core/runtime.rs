@@ -21,13 +21,15 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW};
 
+use super::away::Away;
 use super::machine::{Input, Machine, Mode, Output};
 use super::{AudioCmd, Event, Shared, Snapshot, UiMsg, WM_CORE};
 use crate::guard::desktop;
 use crate::guard::window::{self, RestoreResult};
-use crate::muter;
+use crate::muter::{self, media::Media};
 use crate::store::config::Config;
 use crate::store::journal::{self, Entry, Journal, KEEP_DONE, WindowKind, WindowRecord};
 use crate::store::rules::Rules;
@@ -85,7 +87,15 @@ pub struct Runtime {
     config_path: PathBuf,
     ui: UiLink,
     last_snapshot: Option<Snapshot>,
+    away: Away,
+    /// 下一次看离开计时的时刻（now_ms）
+    away_next: u64,
+    /// 离开计时用：有没有正在播放的音视频
+    media: Media,
 }
+
+/// 离开计时多久看一次
+const AWAY_POLL_MS: u64 = 1_000;
 
 impl Runtime {
     /// 打不开恢复日志就不启动：没有日志不能动别人的窗口。
@@ -118,23 +128,84 @@ impl Runtime {
             config_path,
             ui,
             last_snapshot: None,
+            away: Away::default(),
+            away_next: 0,
+            media: Media::default(),
         })
     }
 
     pub fn run(mut self, rx: Receiver<Event>) {
+        // 离开计时要查系统媒体会话（WinRT），本线程用 MTA
+        if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
+            tracing::warn!("core 线程 COM 初始化失败，离开计时将不看是否正在播放：{e}");
+        }
         self.push_snapshot();
         loop {
-            let ev = match self.machine.next_deadline() {
+            let ev = match self.next_deadline() {
                 Some(t) => rx.recv_timeout(Duration::from_millis(t.saturating_sub(win::now_ms()))),
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match ev {
                 Ok(Event::Quit) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(ev) => self.on_event(ev),
-                Err(RecvTimeoutError::Timeout) => self.feed(Input::Tick),
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.machine.next_deadline().is_some_and(|t| t <= win::now_ms()) {
+                        self.feed(Input::Tick);
+                    }
+                }
             }
+            self.poll_triggers();
         }
         self.shutdown(&rx);
+    }
+
+    /// 最近的定时器：状态机的、离开计时的。
+    fn next_deadline(&self) -> Option<u64> {
+        let away = self.config.triggers.away.then_some(self.away_next);
+        [self.machine.next_deadline(), away].into_iter().flatten().min()
+    }
+
+    /// 离开电脑：到点就清场（只清场，不恢复）。
+    fn poll_triggers(&mut self) {
+        let now = win::now_ms();
+        if self.config.triggers.away && now >= self.away_next {
+            self.away_next = now + AWAY_POLL_MS;
+            let Some(last) = win::idle::last_input_tick() else { return };
+            let idle = win::tick32().wrapping_sub(last);
+            let can_clear = !self.machine.protecting() && !self.machine.game();
+            let threshold = self.config.triggers.away_ms();
+            let media = &mut self.media;
+            let busy = || {
+                let why = if win::idle::session_locked() {
+                    Some("锁屏")
+                } else if win::idle::fullscreen_busy() {
+                    Some("全屏或演示中")
+                } else if media.playing() {
+                    Some("正在播放音视频")
+                } else {
+                    None
+                };
+                if let Some(w) = why {
+                    tracing::debug!("{w}，这次不算离开");
+                }
+                why.is_some()
+            };
+            if self.away.check(last, idle, threshold, can_clear, busy) {
+                self.clear_by(&format!("离开电脑 {} 分钟", threshold / 60_000));
+            }
+        }
+    }
+
+    /// 离开触发的清场。已在保护中、游戏模式中不做任何事。
+    fn clear_by(&mut self, why: &str) {
+        if self.machine.game() {
+            tracing::info!("{why}，游戏模式中不清场");
+        } else if self.machine.protecting() {
+            tracing::debug!("{why}，已在保护中");
+        } else {
+            tracing::info!("{why}，清场");
+            self.feed(Input::Clear);
+        }
     }
 
     fn on_event(&mut self, ev: Event) {
@@ -174,6 +245,10 @@ impl Runtime {
             Event::AudioMuted { programs } => tracing::debug!("本轮静音 {} 个程序", programs.len()),
             Event::Config(c) => self.set_config(*c),
             Event::Recover => self.recover(),
+            Event::MiddleDouble => {
+                tracing::info!("双击中键");
+                self.feed(Input::ToggleClear);
+            }
             Event::Quit => {}
         }
     }
@@ -186,12 +261,12 @@ impl Runtime {
         if self.machine.clear_locked(now) {
             // 只写日志，屏幕上什么都不显示（静默原则）
             match input {
-                Input::ToggleClear => tracing::info!("共享中已在保护，老板键不起作用"),
+                Input::ToggleClear => tracing::info!("共享中已在保护，清场 / 恢复不起作用"),
                 Input::SetGameMode(true) => tracing::info!("共享中已在保护，不能打开游戏模式"),
                 _ => {}
             }
         } else if input == Input::ToggleClear && self.machine.game() {
-            tracing::info!("游戏模式中，老板键不起作用");
+            tracing::info!("游戏模式中，清场 / 恢复不起作用");
         }
         for out in self.machine.handle(input, now) {
             match out {
@@ -258,12 +333,17 @@ impl Runtime {
         let browsers_changed = c.hide_all_browsers != self.config.hide_all_browsers;
         let icons_changed = c.features.hide_desktop_icons != self.config.features.hide_desktop_icons;
         let disabled = c.disabled_meetings(&self.base_rules);
+        let t = &c.triggers;
         tracing::info!(
-            "配置已更新：通知 {}，声音 {}，桌面图标 {}，共享自动清场 {}，不自动清场的会议软件 {:?}",
+            "配置已更新：通知 {}，声音 {}，暂停播放 {}，桌面图标 {}；双击中键 {}，离开电脑 {}（{} 分钟），共享自动清场 {}，不自动清场的会议软件 {:?}",
             on_off(c.features.mute_notifications),
             on_off(c.features.mute_apps),
+            on_off(c.features.pause_media),
             on_off(c.features.hide_desktop_icons),
-            on_off(c.triggers.share_auto),
+            on_off(t.middle_double),
+            on_off(t.away),
+            t.away_ms() / 60_000,
+            on_off(t.share_auto),
             disabled
         );
         self.config = c;
