@@ -293,6 +293,9 @@ mod tests {
         let tm = r.meeting_app_of("WeMeetApp.exe").unwrap();
         assert!(tm.start_on_create && tm.start_classes == ["ScreenShareTrackerWindow"]);
         assert!(!r.meeting_app_of("Feishu.exe").unwrap().start_on_create);
+        let wc = r.meeting_app_of("wwmapp.exe").unwrap();
+        assert!(wc.start_on_create && wc.start_classes == ["SCREEN_CAPTURE_MAGNIFIER_WND"]);
+        assert!(r.is_never_mute("wwmapp.exe"));
         assert_eq!(r.protected_app_of("Weixin.exe").unwrap().id, "wechat");
         assert!(r.is_never_mute("Lark.exe"));
         assert!(!r.is_never_mute("Weixin.exe"));

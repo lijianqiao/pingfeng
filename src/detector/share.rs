@@ -3,6 +3,8 @@
 //!   开始 = 会议进程显示 LarkSSPromptDesktop（只在共享时出现的边框）；结束 = 这个边框隐藏或销毁。
 //! - 腾讯会议：开始 = 会议进程创建 ScreenShareTrackerWindow（共享整个屏幕时随后显示，共享单个窗口时只创建不显示，
 //!   所以规则写 startOnCreate）；结束 = 它隐藏或销毁。它比抓屏窗口早出现，不需要预警。
+//! - 企业微信会议（wwmapp.exe）：开始 = 创建 SCREEN_CAPTURE_MAGNIFIER_WND（放大镜抓屏窗口，始终不显示，startOnCreate）；
+//!   结束 = 它销毁。
 //!
 //! 类名都在 rules/default.json 里，换软件、软件改版只改规则。
 
