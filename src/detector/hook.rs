@@ -99,6 +99,10 @@ fn handle(st: &mut HookState, hwnd: HWND, event: u32, event_time: u32) {
         let _ = st.tx.send(Event::Input(input));
     }
     if event == EVENT_OBJECT_CREATE {
+        // 名单程序建了新窗口：托盘图标可能也新加了，叫托盘扫描线程看一眼（只置个标记，不做别的）
+        if info.is_some_and(|i| i.is_target()) {
+            st.shared.mark_tray_dirty();
+        }
         return;
     }
     if let Some(ev) = st.guard.on_event(&st.shared, &st.rules, event, hwnd, info, event_time) {

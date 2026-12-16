@@ -24,6 +24,11 @@ pub fn config_file() -> PathBuf {
     data_dir().join("config.json")
 }
 
+/// 运行时记下来、下次接着用的东西（托盘图标 uID 等），删掉无妨。
+pub fn state_file() -> PathBuf {
+    data_dir().join("state.json")
+}
+
 /// 用户本地覆盖的规则文件，存在就优先用它。
 pub fn rules_override() -> PathBuf {
     data_dir().join("rules.json")

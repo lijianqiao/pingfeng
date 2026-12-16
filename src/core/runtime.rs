@@ -345,6 +345,7 @@ impl Runtime {
                 }
             }
             Event::TaskbarCreated => {
+                self.shared.mark_tray_dirty();
                 if self.machine.protecting() && !self.tray_hidden.is_empty() {
                     tracing::info!("资源管理器重启了，1 秒后把名单程序的托盘图标再藏一遍");
                     self.tray_next = Some(win::now_ms() + 1_000);

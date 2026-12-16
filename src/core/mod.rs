@@ -37,6 +37,8 @@ pub struct Shared {
     pub middle_double: AtomicBool,
     /// 隐藏名单程序的托盘图标（托盘扫描线程读，关着就不扫）
     pub hide_tray: AtomicBool,
+    /// 名单程序有新窗口了（钩子线程置位），托盘扫描线程据此重扫，平时不轮询
+    tray_dirty: AtomicBool,
     /// 系统通知横幅只藏勾选的程序（横幅来源线程读）
     toast_only: AtomicBool,
     /// 勾选的程序名（小写）
@@ -67,6 +69,7 @@ impl Shared {
             pause_media: AtomicBool::new(true),
             middle_double: AtomicBool::new(false),
             hide_tray: AtomicBool::new(true),
+            tray_dirty: AtomicBool::new(true),
             toast_only: AtomicBool::new(false),
             toast_apps: RwLock::new(Arc::new(Vec::new())),
             toast_pass_hwnd: AtomicU64::new(0),
@@ -136,6 +139,16 @@ impl Shared {
 
     pub fn hide_tray(&self) -> bool {
         self.hide_tray.load(Ordering::Acquire)
+    }
+
+    /// 请托盘扫描线程重扫（名单程序建了新窗口、资源管理器重启）。
+    pub fn mark_tray_dirty(&self) {
+        self.tray_dirty.store(true, Ordering::Release);
+    }
+
+    /// 托盘扫描线程取走「要重扫」标记。
+    pub fn take_tray_dirty(&self) -> bool {
+        self.tray_dirty.swap(false, Ordering::AcqRel)
     }
 
     pub fn pause_media(&self) -> bool {

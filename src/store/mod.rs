@@ -4,3 +4,4 @@ pub mod config;
 pub mod journal;
 pub mod paths;
 pub mod rules;
+pub mod state;
