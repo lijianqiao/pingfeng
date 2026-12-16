@@ -510,7 +510,9 @@ fn sync_edit_window(edit: HWND, rect: Option<R>, dpi: f32, focus: bool) {
     }
 }
 
-fn render(st: &mut State) -> (Option<R>, bool) {
+/// 画一帧。clip：只重画这一块（DIP），None 是整窗。上一帧的内容保留着（RETAIN_CONTENTS），
+/// 命中区域照样按整页算。
+fn render(st: &mut State, clip: Option<R>) -> (Option<R>, bool) {
     let now = win::now_ms();
     let mut v = View {
         tab: st.tab,
@@ -536,7 +538,14 @@ fn render(st: &mut State) -> (Option<R>, bool) {
     unsafe {
         st.rt.BeginDraw();
         gfx::begin(&st.rt, st.dpi);
-        let out = settings_pages::paint_window(&st.rt, &st.gfx, &mut v);
+        let out = match clip {
+            Some(c) => {
+                let mut out = None;
+                gfx::with_rect_clip(&st.rt, c, || out = Some(settings_pages::paint_window(&st.rt, &st.gfx, &mut v)));
+                out.unwrap_or_else(|| settings_pages::paint_window(&st.rt, &st.gfx, &mut v))
+            }
+            None => settings_pages::paint_window(&st.rt, &st.gfx, &mut v),
+        };
         let ended = st.rt.EndDraw(None, None);
         if let Err(e) = ended {
             tracing::debug!("设置窗 EndDraw 失败：{e}");
@@ -545,6 +554,11 @@ fn render(st: &mut State) -> (Option<R>, bool) {
         st.kw_edit_rect = out.kw_edit_rect;
         (out.kw_edit_rect, out.animating)
     }
+}
+
+/// 悬停变化要重画的区域：新旧两个目标的所有命中区域，各向外扩 6 DIP（阴影、描边、抗锯齿边）。
+pub(super) fn hover_rects(hits: &[(R, HitTarget)], targets: [Option<&HitTarget>; 2]) -> Vec<R> {
+    hits.iter().filter(|(_, t)| targets.iter().flatten().any(|x| *x == t)).map(|(r, _)| r.inflate(6.0)).collect()
 }
 
 fn hit_test(hits: &[(R, HitTarget)], x: f32, y: f32) -> Option<HitTarget> {
@@ -558,6 +572,8 @@ fn dip(px: i32, dpi: f32) -> f32 {
 enum Action {
     Close,
     Invalidate,
+    /// 只让这几块失效（DIP，带当时的 DPI）
+    InvalidateRects(Vec<R>, f32),
     ApplyDpi {
         rect: RECT,
         dpi: f32,
@@ -627,7 +643,23 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 unsafe {
                     let _ = BeginPaint(hwnd, &mut ps);
                 }
-                let (edit_rect, animating) = render(st);
+                // 只重画失效的那一块：整窗失效时不裁剪
+                let r = ps.rcPaint;
+                let mut full = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut full);
+                }
+                let clip = (r.left > full.left || r.top > full.top || r.right < full.right || r.bottom < full.bottom)
+                    .then(|| {
+                        let k = st.dpi / 96.0;
+                        R::new(
+                            r.left as f32 / k,
+                            r.top as f32 / k,
+                            (r.right - r.left) as f32 / k,
+                            (r.bottom - r.top) as f32 / k,
+                        )
+                    });
+                let (edit_rect, animating) = render(st, clip);
                 unsafe {
                     let _ = EndPaint(hwnd, &ps);
                     if animating {
@@ -717,16 +749,19 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 }
                 let h = hit_test(&st.hits, dip(x, st.dpi), dip(y, st.dpi));
                 if h != st.hover {
+                    // 悬停变了：只重画旧的和新的那两块
+                    let rects = hover_rects(&st.hits, [st.hover.as_ref(), h.as_ref()]);
                     st.hover = h;
-                    actions.push(Action::Invalidate);
+                    actions.push(Action::InvalidateRects(rects, st.dpi));
                 }
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE => {
                 st.tracking = false;
                 if st.hover.is_some() {
+                    let rects = hover_rects(&st.hits, [st.hover.as_ref(), None]);
                     st.hover = None;
-                    actions.push(Action::Invalidate);
+                    actions.push(Action::InvalidateRects(rects, st.dpi));
                 }
                 st.pressed = None;
                 Some(LRESULT(0))
@@ -820,6 +855,18 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Action::Close => close(),
             Action::Invalidate => unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
+            },
+            Action::InvalidateRects(rects, dpi) => unsafe {
+                let k = dpi / 96.0;
+                for r in rects {
+                    let px = RECT {
+                        left: (r.x * k).floor() as i32,
+                        top: (r.y * k).floor() as i32,
+                        right: (r.right() * k).ceil() as i32,
+                        bottom: (r.bottom() * k).ceil() as i32,
+                    };
+                    let _ = InvalidateRect(Some(hwnd), Some(&px), false);
+                }
             },
             Action::ApplyDpi { rect, dpi, mica, edit, new_font, old_font } => unsafe {
                 let _ = SetWindowPos(
@@ -996,7 +1043,7 @@ fn on_click(st: &mut State, target: HitTarget, actions: &mut Vec<Action>) {
         HitTarget::StartKeywordInput => {
             st.kw_editing = true;
             // 先画一次算出输入框坐标，再在借用外清空文本并把 EDIT 摆过去给焦点
-            let (rect, _) = render(st);
+            let (rect, _) = render(st, None);
             st.edit_shown = rect.is_some();
             actions.push(Action::ClearEdit(st.edit_hwnd));
             actions.push(Action::ShowEdit(st.edit_hwnd, rect, st.dpi, true));

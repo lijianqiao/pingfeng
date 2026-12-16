@@ -235,3 +235,169 @@ fn ui_live_windows() {
     onboarding::close_silent();
     toast::close();
 }
+
+/// 界面一帧要多久（设置窗概览页离屏重画 50 次取平均，打磨方案 P7 的基准）。
+/// cargo test ui_frame_bench -- --ignored --nocapture
+#[test]
+#[ignore]
+fn ui_frame_bench() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let g = Gfx::new(false).unwrap();
+    let base_rules = Rules::builtin();
+    let cfg = Config::default();
+    let app_icons = settings::load_app_icons(&g, &base_rules, &cfg, 64);
+    let idle = snap(Mode::Idle, false);
+    let mut toggles = widgets::ToggleAnims::default();
+    let mut scroll = widgets::ScrollView::default();
+    let mut paint = |dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext| {
+        let mut v = settings_pages::View {
+            tab: settings_pages::Tab::Home,
+            snap: &idle,
+            config: &cfg,
+            base_rules: &base_rules,
+            app_icons: &app_icons,
+            toggles: &mut toggles,
+            scroll: &mut scroll,
+            hover: None,
+            kw_editing: false,
+            add_open: false,
+            blacklist_err: None,
+            kw_preview: None,
+            elevated: &[],
+            toast_senders: &[],
+            recording: false,
+            hotkey_err: None,
+            licenses_open: false,
+            mica: false,
+            now: 0,
+        };
+        settings_pages::paint_window(dc, &g, &mut v);
+    };
+    gfx::offscreen(&g, settings_pages::WIN_W, settings_pages::WIN_H, 96.0, &mut paint).unwrap();
+    let t = std::time::Instant::now();
+    for _ in 0..50 {
+        gfx::offscreen(&g, settings_pages::WIN_W, settings_pages::WIN_H, 96.0, &mut paint).unwrap();
+    }
+    println!("设置窗概览页一帧：{:.2} ms", t.elapsed().as_secs_f64() * 1000.0 / 50.0);
+}
+
+/// 局部重画对不对（打磨方案 P7）：先整页画「不悬停」，再只在新旧悬停区域的外接矩形里画「悬停在 T」，
+/// 结果必须和整页画「悬停在 T」逐像素一样。概览、隐藏名单、触发方式三页的每个命中目标都试一遍。
+/// cargo test partial_redraw_matches_full -- --ignored --nocapture
+#[test]
+#[ignore]
+fn partial_redraw_matches_full() {
+    use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1_RENDER_TARGET_USAGE_NONE, ID2D1DeviceContext,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    use windows::Win32::Graphics::Imaging::WICBitmapCacheOnLoad;
+    use windows::core::Interface;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let g = Gfx::new(false).unwrap();
+    let base_rules = Rules::builtin();
+    let cfg = Config::default();
+    let app_icons = settings::load_app_icons(&g, &base_rules, &cfg, 64);
+    let idle = snap(Mode::Idle, false);
+    let dpi = 144.0;
+    let k = dpi / 96.0;
+    let (pw, ph) = ((settings_pages::WIN_W * k).ceil() as u32, (settings_pages::WIN_H * k).ceil() as u32);
+    // 在同一张位图上连续画（模拟 RETAIN_CONTENTS）
+    let draw = |bmp: &windows::Win32::Graphics::Imaging::IWICBitmap,
+                tab,
+                hover: Option<settings_pages::HitTarget>,
+                clip: Option<R>|
+     -> Vec<(R, settings_pages::HitTarget)> {
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let mut toggles = widgets::ToggleAnims::default();
+        let mut scroll = widgets::ScrollView::default();
+        unsafe {
+            let rt = g.d2d.CreateWicBitmapRenderTarget(bmp, &props).unwrap();
+            let dc: ID2D1DeviceContext = rt.cast().unwrap();
+            dc.BeginDraw();
+            gfx::begin(&dc, dpi);
+            let mut v = settings_pages::View {
+                tab,
+                snap: &idle,
+                config: &cfg,
+                base_rules: &base_rules,
+                app_icons: &app_icons,
+                toggles: &mut toggles,
+                scroll: &mut scroll,
+                hover,
+                kw_editing: false,
+                add_open: false,
+                blacklist_err: None,
+                kw_preview: None,
+                elevated: &[],
+                toast_senders: &[],
+                recording: false,
+                hotkey_err: None,
+                licenses_open: false,
+                mica: false,
+                now: 0,
+            };
+            let mut hits = Vec::new();
+            match clip {
+                Some(c) => gfx::with_rect_clip(&dc, c, || hits = settings_pages::paint_window(&dc, &g, &mut v).hits),
+                None => hits = settings_pages::paint_window(&dc, &g, &mut v).hits,
+            }
+            dc.EndDraw(None, None).unwrap();
+            hits
+        }
+    };
+    let pixels = |bmp: &windows::Win32::Graphics::Imaging::IWICBitmap| {
+        let mut buf = vec![0u8; (pw * ph * 4) as usize];
+        unsafe { bmp.CopyPixels(std::ptr::null(), pw * 4, &mut buf).unwrap() };
+        buf
+    };
+    let new_bmp =
+        || unsafe { g.wic.CreateBitmap(pw, ph, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).unwrap() };
+    let mut checked = 0;
+    for tab in [settings_pages::Tab::Home, settings_pages::Tab::Blacklist, settings_pages::Tab::Triggers] {
+        let probe = new_bmp();
+        let hits = draw(&probe, tab, None, None);
+        let mut targets: Vec<settings_pages::HitTarget> = Vec::new();
+        for (_, t) in &hits {
+            if !targets.contains(t) {
+                targets.push(t.clone());
+            }
+        }
+        for t in targets {
+            let partial = new_bmp();
+            draw(&partial, tab, None, None);
+            let rects = settings::hover_rects(&hits, [None, Some(&t)]);
+            // Windows 把几块失效区域合成一个更新区域，rcPaint 是它的外接矩形（按物理像素取整）
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for r in &rects {
+                x0 = x0.min((r.x * k).floor());
+                y0 = y0.min((r.y * k).floor());
+                x1 = x1.max((r.right() * k).ceil());
+                y1 = y1.max((r.bottom() * k).ceil());
+            }
+            let clip = R::new(x0 / k, y0 / k, (x1 - x0) / k, (y1 - y0) / k);
+            draw(&partial, tab, Some(t.clone()), Some(clip));
+            let full = new_bmp();
+            draw(&full, tab, Some(t.clone()), None);
+            assert!(pixels(&partial) == pixels(&full), "{tab:?} 悬停在 {t:?} 时局部重画和整页重画不一样");
+            checked += 1;
+        }
+    }
+    println!("局部重画核对了 {checked} 个悬停目标，全部和整页重画一致");
+}

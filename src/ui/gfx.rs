@@ -7,6 +7,7 @@
 //!   和离屏 WIC 预览目标共用同一套画法。
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use windows::Win32::Foundation::{HMODULE, HWND};
@@ -19,12 +20,13 @@ use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1Shadow, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_NONE,
     D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_PROPERTY_TYPE_FLOAT,
-    D2D1_PROPERTY_TYPE_VECTOR4, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
-    ID2D1Factory1, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1StrokeStyle,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
+    D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_VECTOR4, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1Geometry,
+    ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -178,6 +180,7 @@ impl Shadow {
 }
 
 /// 排好版的一段文字
+#[derive(Clone)]
 pub struct Text {
     pub layout: IDWriteTextLayout,
     pub w: f32,
@@ -204,7 +207,15 @@ pub struct Gfx {
     family: HSTRING,
     round: ID2D1StrokeStyle,
     dashed: ID2D1StrokeStyle,
+    /// 排好的文字（打磨方案 P7）：原来每画一次都新建 TextFormat 和 TextLayout，设置页一帧要建 35 次以上。
+    /// 键是「字体|字号|字重|字距|宽度|换行|文字」，满了整个清掉。换 DPI 不影响（DirectWrite 按 DIP 排版）。
+    text_cache: RefCell<HashMap<String, Text>>,
+    /// 图标路径几何（SVG path 解析结果），按 path 字符串缓存
+    path_cache: RefCell<HashMap<String, Option<ID2D1PathGeometry>>>,
 }
+
+/// 文字缓存最多存多少条
+const TEXT_CACHE_MAX: usize = 1024;
 
 thread_local! {
     static GFX: RefCell<Option<Rc<Gfx>>> = const { RefCell::new(None) };
@@ -311,7 +322,19 @@ impl Gfx {
                 Some(&[4.0, 3.0]),
             )?;
             let family = ui_family(&dwrite);
-            Ok(Gfx { d2d, dwrite, wic, dcomp, _d2d_device: d2d_device, _d3d: d3d, family, round, dashed })
+            Ok(Gfx {
+                d2d,
+                dwrite,
+                wic,
+                dcomp,
+                _d2d_device: d2d_device,
+                _d3d: d3d,
+                family,
+                round,
+                dashed,
+                text_cache: RefCell::new(HashMap::new()),
+                path_cache: RefCell::new(HashMap::new()),
+            })
         }
     }
 
@@ -340,7 +363,8 @@ impl Gfx {
         let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd,
             pixelSize: D2D_SIZE_U { width: w_px.max(1), height: h_px.max(1) },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            // 保留上一帧：悬停变化时只重画变了的那一小块（打磨方案 P7）
+            presentOptions: D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
         };
         unsafe { self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props) }
     }
@@ -369,6 +393,28 @@ impl Gfx {
     }
 
     fn text_in(&self, family: &HSTRING, s: &str, st: TextStyle) -> Result<Text> {
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}|{s}",
+            family.to_string_lossy(),
+            st.size.to_bits(),
+            st.weight,
+            st.tracking.to_bits(),
+            st.max_w.to_bits(),
+            st.wrap
+        );
+        if let Some(t) = self.text_cache.borrow().get(&key) {
+            return Ok(t.clone());
+        }
+        let t = self.layout_text(family, s, st)?;
+        let mut c = self.text_cache.borrow_mut();
+        if c.len() >= TEXT_CACHE_MAX {
+            c.clear();
+        }
+        c.insert(key, t.clone());
+        Ok(t)
+    }
+
+    fn layout_text(&self, family: &HSTRING, s: &str, st: TextStyle) -> Result<Text> {
         unsafe {
             let fmt = self.dwrite.CreateTextFormat(
                 family,
@@ -407,8 +453,17 @@ impl Gfx {
         }
     }
 
-    /// 由 SVG path 建几何
+    /// 由 SVG path 建几何（缓存）。
     fn path(&self, d: &str) -> Option<ID2D1PathGeometry> {
+        if let Some(g) = self.path_cache.borrow().get(d) {
+            return g.clone();
+        }
+        let g = self.build_path(d);
+        self.path_cache.borrow_mut().insert(d.to_string(), g.clone());
+        g
+    }
+
+    fn build_path(&self, d: &str) -> Option<ID2D1PathGeometry> {
         let segs = svg::parse(d)?;
         unsafe {
             let base: &ID2D1Factory = &self.d2d;
