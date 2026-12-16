@@ -1,6 +1,6 @@
 //! 恢复日志 recovery.journal（JSON Lines）。
 //!
-//! 每次隐藏窗口、静音之前追加一条记录；恢复后追加一条 restored；
+//! 每次隐藏窗口、托盘图标、静音之前追加一条记录；恢复后追加一条 restored；
 //! 整轮恢复完归档成 .done（保留最近 5 份）并清空当前日志。
 //! 程序崩溃或被杀后，下次启动读这个文件，把没恢复的逆序恢复。
 
@@ -69,13 +69,32 @@ pub struct AudioRecord {
     pub prev_mute: bool,
 }
 
+/// 名单程序的托盘图标（系统设计「守护 · 托盘图标一起藏」）：由所属窗口 + uID 标识。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TrayRecord {
+    /// 图标所属窗口（常是隐藏窗口或消息窗口）
+    pub hwnd: u64,
+    pub uid: u32,
+    /// 防止窗口句柄被复用
+    pub pid: u32,
+    pub exe: String,
+}
+
+impl TrayRecord {
+    pub fn same_icon(&self, o: &TrayRecord) -> bool {
+        self.hwnd == o.hwnd && self.uid == o.uid
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Entry {
     Window(WindowRecord),
     Audio(AudioRecord),
+    Tray(TrayRecord),
     RestoredWindow { hwnd: u64 },
     RestoredAudio { key: String },
+    RestoredTray { hwnd: u64, uid: u32 },
 }
 
 /// 日志里还没恢复的项，按写入顺序。
@@ -83,13 +102,14 @@ pub enum Entry {
 pub struct Pending {
     pub windows: Vec<WindowRecord>,
     pub audio: Vec<AudioRecord>,
+    pub trays: Vec<TrayRecord>,
     /// 读不懂的行数（截断的最后一行等）
     pub bad_lines: usize,
 }
 
 impl Pending {
     pub fn is_empty(&self) -> bool {
-        self.windows.is_empty() && self.audio.is_empty()
+        self.windows.is_empty() && self.audio.is_empty() && self.trays.is_empty()
     }
 }
 
@@ -105,6 +125,7 @@ pub fn pending_from_text(text: &str) -> Pending {
     }
     let mut restored_w = HashSet::new();
     let mut restored_a = HashSet::new();
+    let mut restored_t = HashSet::new();
     for e in &entries {
         match e {
             Entry::RestoredWindow { hwnd } => {
@@ -113,32 +134,41 @@ pub fn pending_from_text(text: &str) -> Pending {
             Entry::RestoredAudio { key } => {
                 restored_a.insert(key.clone());
             }
+            Entry::RestoredTray { hwnd, uid } => {
+                restored_t.insert((*hwnd, *uid));
+            }
             _ => {}
         }
     }
     let mut out = Pending { bad_lines: bad, ..Default::default() };
     let mut seen_w = HashSet::new();
     let mut seen_a = HashSet::new();
+    let mut seen_t = HashSet::new();
     for e in entries {
         match e {
             Entry::Window(w) if !restored_w.contains(&w.hwnd) && seen_w.insert(w.hwnd) => out.windows.push(w),
             Entry::Audio(a) if !restored_a.contains(&a.key) && seen_a.insert(a.key.clone()) => out.audio.push(a),
+            Entry::Tray(t) if !restored_t.contains(&(t.hwnd, t.uid)) && seen_t.insert((t.hwnd, t.uid)) => {
+                out.trays.push(t)
+            }
             _ => {}
         }
     }
     out
 }
 
-/// 解析日志文本，取出所有 Window/Audio 记录（忽略已恢复标记）。
+/// 解析日志文本，取出所有 Window/Audio/Tray 记录（忽略已恢复标记）。
 /// 用于对已归档的 .done 日志做「窗口找回」：同一个 hwnd / key 只保留第一次记录。
 pub fn all_records_from_text(text: &str) -> Pending {
     let mut out = Pending::default();
     let mut seen_w = HashSet::new();
     let mut seen_a = HashSet::new();
+    let mut seen_t = HashSet::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         match serde_json::from_str::<Entry>(line) {
             Ok(Entry::Window(w)) if seen_w.insert(w.hwnd) => out.windows.push(w),
             Ok(Entry::Audio(a)) if seen_a.insert(a.key.clone()) => out.audio.push(a),
+            Ok(Entry::Tray(t)) if seen_t.insert((t.hwnd, t.uid)) => out.trays.push(t),
             Ok(_) => {}
             Err(_) => out.bad_lines += 1,
         }
@@ -325,6 +355,19 @@ mod tests {
         assert_eq!(last.windows[0].hwnd, 3);
         assert_eq!(latest_done(&path).unwrap(), Some(dir.join("recovery.20261215-000003-000.done")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_records_pending_until_restored() {
+        let t = |hwnd, uid| TrayRecord { hwnd, uid, pid: 7, exe: "QQ.exe".into() };
+        let lines =
+            [Entry::Tray(t(5, 3)), Entry::Tray(t(5, 4)), Entry::Tray(t(5, 3)), Entry::RestoredTray { hwnd: 5, uid: 4 }];
+        let text: String = lines.iter().map(|e| serde_json::to_string(e).unwrap() + "\n").collect();
+        let p = pending_from_text(&text);
+        assert_eq!(p.trays, vec![t(5, 3)]);
+        assert!(!p.is_empty());
+        assert_eq!(all_records_from_text(&text).trays, vec![t(5, 3), t(5, 4)]);
+        assert!(text.contains("\"op\":\"tray\""));
     }
 
     #[test]

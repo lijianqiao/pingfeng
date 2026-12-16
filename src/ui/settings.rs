@@ -854,6 +854,10 @@ fn on_click(st: &mut State, target: HitTarget, actions: &mut Vec<Action>) {
             st.config.features.hide_desktop_icons = !st.config.features.hide_desktop_icons;
             commit(st, actions);
         }
+        HitTarget::FeatTray => {
+            st.config.features.hide_tray_icons = !st.config.features.hide_tray_icons;
+            commit(st, actions);
+        }
         HitTarget::FeatNotif => {
             st.config.features.mute_notifications = !st.config.features.mute_notifications;
             commit(st, actions);

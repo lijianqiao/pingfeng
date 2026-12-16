@@ -80,6 +80,8 @@ icon!(TICK, Path("M5 12.5l4.5 4.5L19 7.5"));
 icon!(MOUSE, Rect(6.0, 3.0, 12.0, 18.0, 6.0), Path("M12 7v4"));
 icon!(CLOCK, Circle(12.0, 12.0, 9.0), Path("M12 7v5l3 2"));
 icon!(PAUSE, Path("M7 5h3v14H7zM14 5h3v14h-3z"));
+// S3 概览：隐藏名单程序的托盘图标（任务栏 + 溢出区的「^」）
+icon!(TRAY, Path("M3 15h18v5H3z"), Path("m8 10 4-4 4 4"));
 
 /// 单测用：所有 path，保证都能解析
 #[cfg(test)]
@@ -120,6 +122,8 @@ pub const ALL_PATHS: &[&str] = &[
     "M12 7v4",
     "M12 7v5l3 2",
     "M7 5h3v14H7zM14 5h3v14h-3z",
+    "M3 15h18v5H3z",
+    "m8 10 4-4 4 4",
 ];
 
 #[cfg(test)]
@@ -162,6 +166,7 @@ mod tests {
             &MOUSE,
             &CLOCK,
             &PAUSE,
+            &TRAY,
         ];
         for icon in all {
             for p in icon.parts {

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::store::config::Config;
-use crate::store::journal::WindowRecord;
+use crate::store::journal::{TrayRecord, WindowRecord};
 use crate::store::rules::Rules;
 use machine::{Input, Mode};
 
@@ -35,6 +35,8 @@ pub struct Shared {
     pub pause_media: AtomicBool,
     /// 双击鼠标中键清场 / 恢复（意图线程读）
     pub middle_double: AtomicBool,
+    /// 隐藏名单程序的托盘图标（托盘扫描线程读，关着就不扫）
+    pub hide_tray: AtomicBool,
     /// 规则快照（黑名单改动时由 core 替换；热路径靠 rules_gen 判断是否需要克隆新 Arc）
     rules: RwLock<Arc<Rules>>,
     /// 规则代次号：每次黑名单更新加一，钩子和音频线程据此刷新本地缓存
@@ -57,6 +59,7 @@ impl Shared {
             all_browsers: AtomicBool::new(false),
             pause_media: AtomicBool::new(true),
             middle_double: AtomicBool::new(false),
+            hide_tray: AtomicBool::new(true),
             rules: RwLock::new(Arc::new(rules)),
             rules_gen: AtomicU64::new(0),
             shell_classes,
@@ -90,6 +93,11 @@ impl Shared {
         self.strict.store(c.strict_mode, Ordering::Release);
         self.pause_media.store(c.features.pause_media, Ordering::Release);
         self.middle_double.store(c.triggers.middle_double, Ordering::Release);
+        self.hide_tray.store(c.features.hide_tray_icons, Ordering::Release);
+    }
+
+    pub fn hide_tray(&self) -> bool {
+        self.hide_tray.load(Ordering::Acquire)
     }
 
     pub fn pause_media(&self) -> bool {
@@ -138,6 +146,10 @@ pub enum Event {
     Recover,
     /// 意图线程：双击了鼠标中键（同老板键）
     MiddleDouble,
+    /// 托盘扫描线程：名单程序现在的托盘图标（有变化才发，整份）
+    TrayIcons(Vec<TrayRecord>),
+    /// 界面线程：资源管理器重启了（程序会重新加托盘图标）
+    TaskbarCreated,
     /// 退出：恢复全部后结束
     Quit,
 }

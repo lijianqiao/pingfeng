@@ -134,7 +134,8 @@ mod imp {
     pub fn main() {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let hide = args.iter().any(|a| a == "hide");
-        let mut exes: Vec<String> = args.iter().filter(|a| a.as_str() != "hide").cloned().collect();
+        let mut exes: Vec<String> =
+            args.iter().filter(|a| a.as_str() != "hide" && a.as_str() != "quick").cloned().collect();
         if exes.is_empty() {
             exes = vec!["Weixin.exe".into(), "QQ.exe".into()];
         }
@@ -171,8 +172,11 @@ mod imp {
         for (exe, h, id) in &found {
             println!("藏 {exe} uID={id}：{}", if set_hidden(*h, *id, true) { "成功" } else { "失败" });
         }
-        println!("看一下任务栏右下角和「^」溢出区，15 秒后放回……");
-        std::thread::sleep(Duration::from_secs(15));
+        for (exe, h, id) in &found {
+            println!("藏起后 {exe} uID={id} 还能查到：{}", icon_exists(*h, *id));
+        }
+        println!("看一下任务栏右下角和「^」溢出区，稍后放回……");
+        std::thread::sleep(Duration::from_secs(if args.iter().any(|a| a == "quick") { 1 } else { 15 }));
         for (exe, h, id) in &found {
             println!("放回 {exe} uID={id}：{}", if set_hidden(*h, *id, false) { "成功" } else { "失败" });
         }

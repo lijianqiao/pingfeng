@@ -56,11 +56,19 @@ pub struct Features {
     pub mute_apps: bool,
     /// 清场前暂停正在播放的音视频，恢复时只让被暂停的继续播放
     pub pause_media: bool,
+    /// 隐藏名单程序的托盘图标
+    pub hide_tray_icons: bool,
 }
 
 impl Default for Features {
     fn default() -> Self {
-        Features { hide_desktop_icons: true, mute_notifications: true, mute_apps: true, pause_media: true }
+        Features {
+            hide_desktop_icons: true,
+            mute_notifications: true,
+            mute_apps: true,
+            pause_media: true,
+            hide_tray_icons: true,
+        }
     }
 }
 

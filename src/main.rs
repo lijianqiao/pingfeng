@@ -124,7 +124,9 @@ fn run() -> anyhow::Result<()> {
         runtime.run(ev_rx);
     })?;
     let (hook, hook_tid) = detector::hook::spawn(shared.clone(), ev_tx.clone())?;
-    let (intent, intent_tid) = detector::intent::spawn(shared, ev_tx.clone())?;
+    let (intent, intent_tid) = detector::intent::spawn(shared.clone(), ev_tx.clone())?;
+    // 托盘扫描线程：只找不改，core 退出后下次要发结果时自己结束，不用等它
+    let _tray = guard::tray::spawn(shared, ev_tx.clone())?;
     tracing::info!("屏风已就绪：托盘图标左键打开弹窗、右键打开菜单；老板键 {} 清场/恢复", config.hotkeys.toggle_clear);
 
     ui::run(ui_hwnd, ev_tx.clone(), ui_rx, done_rx, config, base_rules, console);

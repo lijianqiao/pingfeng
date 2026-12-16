@@ -40,6 +40,7 @@ pub enum HitTarget {
     FeatAudio,
     FeatMedia,
     FeatIcons,
+    FeatTray,
     Autostart,
     /// 「清场后切到」：打开窗口选择框
     SwitchTo,
@@ -408,6 +409,16 @@ fn paint_home(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut PageCtx
             HitTarget::FeatMedia,
         ),
         (row("home:icons", &icons::MONITOR, "隐藏桌面图标", None, f.hide_desktop_icons), HitTarget::FeatIcons),
+        (
+            row(
+                "home:tray",
+                &icons::TRAY,
+                "隐藏名单程序的托盘图标",
+                Some("任务栏右下角和「^」里的都藏"),
+                f.hide_tray_icons,
+            ),
+            HitTarget::FeatTray,
+        ),
         (row("home:boot", &icons::POWER, "开机启动", None, v.config.autostart), HitTarget::Autostart),
     ];
     for (row, target) in rows {

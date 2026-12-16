@@ -2,9 +2,11 @@
 //!
 //! 收所有线程投来的事件，交给状态机，按状态机的输出执行：
 //! - 开始保护：记下最前面的窗口，先让音频线程静音（并行），打开快路径，再批量「写恢复日志 → 隐藏」
-//!   桌面图标和现有窗口；老板键清场的再切到「清场后切到」的程序。
+//!   桌面图标、现有窗口和名单程序的托盘图标；老板键清场的再切到「清场后切到」的程序。
 //! - 快路径隐藏了窗口：补记恢复日志，记进待恢复列表。
-//! - 结束保护：先关快路径，再让音频线程取消静音，然后按隐藏的逆序恢复窗口，最后桌面图标；
+//! - 托盘扫描线程报来名单程序的托盘图标：保护中新出现的当场藏，不该藏的放回；保护中每 2 秒再藏一遍
+//!   （程序自己删了重加图标、资源管理器重启都会让图标冒出来）。
+//! - 结束保护：先关快路径，再让音频线程取消静音，然后按隐藏的逆序恢复窗口，再放回托盘图标，最后桌面图标；
 //!   共享中放行过的窗口不挪位置，只显示出来。弹窗、托盘预览、系统通知横幅只藏不恢复。
 //!   老板键恢复时，清场那一刻最前面的窗口如果是我们藏的，放回最前面并给焦点。
 //! - 窗口和声音都恢复完，归档恢复日志。
@@ -27,11 +29,11 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW}
 use super::away::Away;
 use super::machine::{Input, Machine, Mode, Output};
 use super::{AudioCmd, Event, Shared, Snapshot, UiMsg, WM_CORE};
-use crate::guard::desktop;
 use crate::guard::window::{self, RestoreResult};
+use crate::guard::{desktop, tray};
 use crate::muter::{self, media::Media};
 use crate::store::config::Config;
-use crate::store::journal::{self, Entry, Journal, KEEP_DONE, WindowKind, WindowRecord};
+use crate::store::journal::{self, Entry, Journal, KEEP_DONE, TrayRecord, WindowKind, WindowRecord};
 use crate::store::rules::Rules;
 use crate::win::{
     self,
@@ -92,7 +94,18 @@ pub struct Runtime {
     away_next: u64,
     /// 离开计时用：有没有正在播放的音视频
     media: Media,
+    /// 托盘扫描线程最近报来的名单程序托盘图标
+    tray_known: Vec<TrayRecord>,
+    /// 本轮藏起来的托盘图标
+    tray_hidden: Vec<TrayRecord>,
+    /// 本轮要不要藏托盘图标（开始保护时按开关定；已清场中改开关当场改）
+    tray_on: bool,
+    /// 下一次再藏一遍托盘图标的时刻（now_ms）
+    tray_next: Option<u64>,
 }
+
+/// 保护中多久再藏一遍托盘图标
+const TRAY_REASSERT_MS: u64 = 2_000;
 
 /// 离开计时多久看一次
 const AWAY_POLL_MS: u64 = 1_000;
@@ -131,6 +144,10 @@ impl Runtime {
             away: Away::default(),
             away_next: 0,
             media: Media::default(),
+            tray_known: Vec::new(),
+            tray_hidden: Vec::new(),
+            tray_on: false,
+            tray_next: None,
         })
     }
 
@@ -159,15 +176,25 @@ impl Runtime {
         self.shutdown(&rx);
     }
 
-    /// 最近的定时器：状态机的、离开计时的。
+    /// 最近的定时器：状态机的、离开计时的、再藏托盘图标的。
     fn next_deadline(&self) -> Option<u64> {
         let away = self.config.triggers.away.then_some(self.away_next);
-        [self.machine.next_deadline(), away].into_iter().flatten().min()
+        [self.machine.next_deadline(), away, self.tray_next].into_iter().flatten().min()
     }
 
-    /// 离开电脑：到点就清场（只清场，不恢复）。
+    /// 离开电脑：到点就清场（只清场，不恢复）。保护中到点再藏一遍托盘图标。
     fn poll_triggers(&mut self) {
         let now = win::now_ms();
+        if self.tray_next.is_some_and(|t| now >= t) {
+            if self.machine.protecting() && !self.tray_hidden.is_empty() {
+                for t in &self.tray_hidden {
+                    tray::set_hidden(t, true);
+                }
+                self.tray_next = Some(now + TRAY_REASSERT_MS);
+            } else {
+                self.tray_next = None;
+            }
+        }
         if self.config.triggers.away && now >= self.away_next {
             self.away_next = now + AWAY_POLL_MS;
             let Some(last) = win::idle::last_input_tick() else { return };
@@ -248,6 +275,21 @@ impl Runtime {
             Event::MiddleDouble => {
                 tracing::info!("双击中键");
                 self.feed(Input::ToggleClear);
+            }
+            Event::TrayIcons(list) => {
+                self.tray_known = list;
+                if self.machine.protecting() {
+                    let (hid, shown) = self.sync_trays();
+                    if hid + shown > 0 {
+                        tracing::info!("保护中托盘图标有变化：新藏 {hid} 个，放回 {shown} 个");
+                    }
+                }
+            }
+            Event::TaskbarCreated => {
+                if self.machine.protecting() && !self.tray_hidden.is_empty() {
+                    tracing::info!("资源管理器重启了，1 秒后把名单程序的托盘图标再藏一遍");
+                    self.tray_next = Some(win::now_ms() + 1_000);
+                }
             }
             Event::Quit => {}
         }
@@ -332,14 +374,16 @@ impl Runtime {
             || c.keywords != self.config.keywords;
         let browsers_changed = c.hide_all_browsers != self.config.hide_all_browsers;
         let icons_changed = c.features.hide_desktop_icons != self.config.features.hide_desktop_icons;
+        let tray_changed = c.features.hide_tray_icons != self.config.features.hide_tray_icons;
         let disabled = c.disabled_meetings(&self.base_rules);
         let t = &c.triggers;
         tracing::info!(
-            "配置已更新：通知 {}，声音 {}，暂停播放 {}，桌面图标 {}；双击中键 {}，离开电脑 {}（{} 分钟），共享自动清场 {}，不自动清场的会议软件 {:?}",
+            "配置已更新：通知 {}，声音 {}，暂停播放 {}，桌面图标 {}，托盘图标 {}；双击中键 {}，离开电脑 {}（{} 分钟），共享自动清场 {}，不自动清场的会议软件 {:?}",
             on_off(c.features.mute_notifications),
             on_off(c.features.mute_apps),
             on_off(c.features.pause_media),
             on_off(c.features.hide_desktop_icons),
+            on_off(c.features.hide_tray_icons),
             on_off(t.middle_double),
             on_off(t.away),
             t.away_ms() / 60_000,
@@ -361,6 +405,12 @@ impl Runtime {
         if manual && (rules_changed || browsers_changed || icons_changed) {
             self.shared.all_browsers.store(self.config.hide_all_browsers, Ordering::Release);
             self.apply_now(rules_changed);
+        }
+        if manual && tray_changed {
+            // 名单改了的托盘图标由扫描线程重新报来时再同步
+            self.tray_on = self.config.features.hide_tray_icons;
+            let (hid, shown) = self.sync_trays();
+            tracing::info!("清场中托盘图标开关改动，当场生效：藏 {hid} 个，放回 {shown} 个");
         }
         self.feed(Input::SetDisabledMeetings(disabled));
     }
@@ -530,6 +580,7 @@ impl Runtime {
             (done, false)
         };
         let unmuted = muter::restore_records(&records.audio);
+        let trays = tray::restore_records(&records.trays);
         let mut recovered = 0usize;
         for rec in records.windows.iter().rev().filter(|r| r.kind.restorable()) {
             let hwnd = win::hwnd_of(rec.hwnd);
@@ -543,7 +594,7 @@ impl Runtime {
         if from_current && let Err(e) = self.journal.archive(&win::file_stamp(), KEEP_DONE) {
             tracing::warn!("找回后归档恢复日志失败：{e}");
         }
-        tracing::info!("窗口找回完成：找回 {recovered} 个窗口，恢复 {unmuted} 路声音");
+        tracing::info!("窗口找回完成：找回 {recovered} 个窗口，恢复 {unmuted} 路声音，放回 {trays} 个托盘图标");
         if recovered > 0 && unmuted > 0 {
             self.toast("已找回", format!("{recovered} 个窗口 · {unmuted} 路声音"));
         } else if recovered > 0 {
@@ -553,6 +604,57 @@ impl Runtime {
         } else {
             self.toast("窗口找回", "没有要找回的窗口".into());
         }
+    }
+
+    /// 让藏着的托盘图标和扫描线程报来的、本轮开关对上：不该藏的（关了开关、程序退出、不在名单了）放回，
+    /// 新出现的先写恢复日志再藏。返回（新藏几个，放回几个）。
+    fn sync_trays(&mut self) -> (usize, usize) {
+        let mut shown = 0;
+        for t in std::mem::take(&mut self.tray_hidden) {
+            if self.tray_on && self.tray_known.iter().any(|k| k.same_icon(&t) && k.pid == t.pid) {
+                self.tray_hidden.push(t);
+                continue;
+            }
+            if tray::set_hidden(&t, false) {
+                tracing::info!("放回 {} 的托盘图标", t.exe);
+                shown += 1;
+            }
+            self.append(&Entry::RestoredTray { hwnd: t.hwnd, uid: t.uid });
+        }
+        let mut hid = 0;
+        if self.tray_on {
+            let new: Vec<TrayRecord> =
+                self.tray_known.iter().filter(|k| !self.tray_hidden.iter().any(|h| h.same_icon(k))).cloned().collect();
+            for t in new {
+                // 先写恢复日志，再藏；写不进去就不碰
+                if !tray::exists(t.hwnd, t.uid) || !self.append(&Entry::Tray(t.clone())) {
+                    continue;
+                }
+                if tray::set_hidden(&t, true) {
+                    tracing::info!("隐藏 {} 的托盘图标", t.exe);
+                    hid += 1;
+                    self.tray_hidden.push(t);
+                } else {
+                    tracing::warn!("{} 的托盘图标没藏住", t.exe);
+                    self.append(&Entry::RestoredTray { hwnd: t.hwnd, uid: t.uid });
+                }
+            }
+        }
+        self.tray_next = (!self.tray_hidden.is_empty()).then(|| win::now_ms() + TRAY_REASSERT_MS);
+        (hid, shown)
+    }
+
+    /// 放回本轮藏起来的全部托盘图标，返回放回了几个。
+    fn restore_trays(&mut self) -> usize {
+        self.tray_next = None;
+        let mut n = 0;
+        for t in std::mem::take(&mut self.tray_hidden).iter().rev() {
+            if tray::set_hidden(t, false) {
+                n += 1;
+            }
+            self.append(&Entry::RestoredTray { hwnd: t.hwnd, uid: t.uid });
+        }
+        n
     }
 
     fn append(&mut self, e: &Entry) -> bool {
@@ -609,8 +711,10 @@ impl Runtime {
             self.hide_desktop_icons();
         }
         self.hide_targets();
+        self.tray_on = self.config.features.hide_tray_icons;
+        let (trays, _) = self.sync_trays();
         tracing::info!(
-            "开始保护（{}）：隐藏 {} 个窗口，用时 {} ms",
+            "开始保护（{}）：隐藏 {} 个窗口、{trays} 个托盘图标，用时 {} ms",
             if silent { "共享" } else { "清场" },
             self.stats.windows + self.stats.popups + self.stats.toasts,
             t0.elapsed().as_millis()
@@ -639,8 +743,13 @@ impl Runtime {
         self.focus_hwnd = None;
         let mut focus_rec: Option<WindowRecord> = None;
         let (mut ok, mut gone, mut still) = (0, 0, 0);
+        let mut trays: Option<usize> = None;
         let hidden = std::mem::take(&mut self.hidden);
         for rec in hidden.iter().rev() {
+            // 托盘图标在窗口之后、桌面图标之前放回
+            if rec.kind == WindowKind::DesktopIcons && trays.is_none() {
+                trays = Some(self.restore_trays());
+            }
             let r = if self.released.contains(&rec.hwnd) {
                 window::show_as_is(rec)
             } else if Some(rec.hwnd) == focus_hwnd && rec.kind == WindowKind::Window {
@@ -659,6 +768,10 @@ impl Runtime {
             }
             self.append(&Entry::RestoredWindow { hwnd: rec.hwnd });
         }
+        let trays = match trays {
+            Some(n) => n,
+            None => self.restore_trays(),
+        };
         if let Some(rec) = focus_rec {
             let h = win::hwnd_of(rec.hwnd);
             if win::is_window(h) && win::visible(h) {
@@ -668,7 +781,7 @@ impl Runtime {
         }
         let s = &self.stats;
         tracing::info!(
-            "结束保护：恢复 {ok} 个（已关闭 {gone}，仍不可见 {still}），用时 {} ms；本轮共藏窗口 {} 次、弹窗 {} 个、系统通知横幅 {} 次，放行 {} 次，重新隐藏 {} 次",
+            "结束保护：恢复 {ok} 个（已关闭 {gone}，仍不可见 {still}），放回托盘图标 {trays} 个，用时 {} ms；本轮共藏窗口 {} 次、弹窗 {} 个、系统通知横幅 {} 次，放行 {} 次，重新隐藏 {} 次",
             t0.elapsed().as_millis(),
             s.windows,
             s.popups,
@@ -686,6 +799,7 @@ impl Runtime {
     fn clear_journal_if_done(&mut self) {
         if !self.machine.protecting()
             && self.hidden.is_empty()
+            && self.tray_hidden.is_empty()
             && !self.audio_pending
             && let Err(e) = self.journal.archive(&win::file_stamp(), KEEP_DONE)
         {
@@ -695,7 +809,7 @@ impl Runtime {
 
     /// 退出：保护中就完整恢复一遍，等音频线程回执（最多 2 秒），再让它退出。
     fn shutdown(mut self, rx: &Receiver<Event>) {
-        if self.machine.protecting() || !self.hidden.is_empty() {
+        if self.machine.protecting() || !self.hidden.is_empty() || !self.tray_hidden.is_empty() {
             self.release(false);
         }
         let deadline = Instant::now() + Duration::from_secs(2);

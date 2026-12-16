@@ -497,8 +497,9 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         m if m >= 0xC000 && with_state(|st| st.taskbar_created == m).unwrap_or(false) => {
-            // 资源管理器重启了，托盘图标要重新加
+            // 资源管理器重启了，托盘图标要重新加；保护中名单程序的托盘图标也要再藏一遍
             with_state(|st| {
+                let _ = st.tx.send(Event::TaskbarCreated);
                 st.tray.lost();
                 let t = tip(&st.snap);
                 st.tray.update(st.snap.game(), &t);

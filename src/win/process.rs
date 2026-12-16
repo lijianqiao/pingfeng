@@ -242,6 +242,11 @@ impl Classifier {
         self.cache.clear();
     }
 
+    /// pid 被别的程序复用了：丢掉这个 pid 的缓存。
+    pub fn forget(&mut self, pid: u32) {
+        self.cache.remove(&pid);
+    }
+
     pub fn get(&mut self, pid: u32) -> Arc<ProcInfo> {
         if let Some(v) = self.cache.get(&pid) {
             return v.clone();
