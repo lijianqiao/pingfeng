@@ -1,9 +1,9 @@
 //! 主线程（界面）：隐藏的消息窗口 + 托盘 + 全局热键 + 自绘浮层与设置窗 + 消息循环。
 //!
-//! - 托盘图标（S1）：左键打开 S2 托盘弹窗，右键打开自绘小菜单（窗口找回 / 设置 / 退出）。
-//! - 热键：Ctrl+Alt+H 清场/恢复，Ctrl+Alt+P 暂停 1 小时 / 继续（可在设置窗 S3 热键页录制修改）。
-//! - core 推来的状态快照：更新托盘图标颜色和提示文字；
-//!   进入共享相关状态那一刻关掉 S2/菜单/S3/S4/S5/S6（静默原则）；共享中用户自己点开的 S2/S3 实时刷新。
+//! - 托盘图标（S1）：左键打开 S2 托盘弹窗，右键打开自绘小菜单（窗口找回 / 游戏模式 / 设置 / 退出）。
+//! - 老板键：默认 Ctrl+Alt+H 清场/恢复（设置窗「触发方式」页录制修改）。游戏模式下注销，退出游戏模式再注册。
+//! - core 推来的状态快照：更新托盘图标颜色（游戏模式灰色）和提示文字；
+//!   进入共享相关状态那一刻关掉 S2/菜单/S3/S4/S6 和窗口选择框（静默原则）；共享中用户自己点开的 S2/S3 实时刷新。
 //! - 首次运行（first_run_done == false）：不在共享时弹出 S6 首次引导，共享中则等结束后再出。
 //! - 注销、关机（WM_ENDSESSION）与 --console 下 Ctrl+C：先让 core 恢复全部再退出。
 
@@ -13,8 +13,10 @@ mod icons;
 mod layer;
 mod menu;
 mod onboarding;
+mod picker;
 mod popup;
-mod report;
+#[cfg(test)]
+mod preview;
 mod settings;
 mod settings_pages;
 mod svg;
@@ -42,22 +44,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, w};
 
-use crate::core::machine::{Input, Mode};
-use crate::core::{Event, Report, Snapshot, UiMsg, WM_CORE};
-use crate::store::config::{Config, Hotkey, Popups};
+use crate::core::machine::Input;
+use crate::core::{Event, Snapshot, UiMsg, WM_CORE};
+use crate::store::config::{Config, Hotkey};
 use crate::store::rules::Rules;
-use settings_pages::HotkeySlot;
 use tray::{Tray, WM_TRAY};
 
 const HOTKEY_CLEAR: i32 = 1;
-const HOTKEY_PAUSE: i32 = 2;
 
-/// 战报延时弹出的定时器
-const TIMER_REPORT: usize = 1;
 /// 启动后延时弹首次引导的定时器（避开刚启动时钩子线程补发的 ShareStart）
 const TIMER_ONBOARDING: usize = 2;
-/// 共享结束后多久弹战报
-const REPORT_DELAY_MS: u32 = 1500;
 const ONBOARDING_DELAY_MS: u32 = 300;
 
 /// NOTIFYICON_VERSION_4 下左键单击 / 键盘选中的通知
@@ -74,8 +70,10 @@ struct UiState {
     snap: Snapshot,
     tray: Tray,
     taskbar_created: u32,
-    /// 最近一次共享的战报（S2「战报」打开它）
-    last_report: Option<Report>,
+    /// 老板键现在注册着
+    hotkey_on: bool,
+    /// 正在录制新老板键（录制期间不注册）
+    recording: bool,
     /// 首次引导还没弹出（启动时在共享或共享开始时被迫关闭，等不共享时再出）
     onboarding_pending: bool,
 }
@@ -167,21 +165,18 @@ fn register_hotkey(hwnd: HWND, id: i32, text: &str) -> bool {
     }
     match unsafe { RegisterHotKey(Some(hwnd), id, mods, k.vk) } {
         Ok(()) => {
-            tracing::info!("热键 {} 已注册", k.format());
+            tracing::info!("老板键 {} 已注册", k.format());
             true
         }
         Err(e) => {
-            tracing::warn!("热键 {} 注册失败（可能被别的软件占用）：{e}", k.format());
+            tracing::warn!("老板键 {} 注册失败（可能被别的软件占用）：{e}", k.format());
             false
         }
     }
 }
 
 fn tip(snap: &Snapshot) -> String {
-    match snap.paused_left_ms {
-        Some(ms) if snap.mode == Mode::Paused => format!("屏风 · 已暂停（{} 分钟后恢复）", (ms / 60_000).max(1)),
-        _ => format!("屏风 · {}", snap.status_word()),
-    }
+    format!("屏风 · {}", snap.status_word())
 }
 
 /// 跑主线程消息循环，收到 WM_QUIT 返回。console：有没有控制台（要不要装 Ctrl+C 处理）。
@@ -195,7 +190,7 @@ pub fn run(
     console: bool,
 ) {
     let _ = QUIT.set(QuitCtx { tx: tx.clone(), core_done: core_done.clone(), hwnd: hwnd.0 as usize as u64 });
-    // 界面线程用 STA（WIC、取程序图标、剪贴板、文件选择框）
+    // 界面线程用 STA（WIC、取程序图标、文件选择框）
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -206,11 +201,10 @@ pub fn run(
             }
         }
     }
-    register_hotkey(hwnd, HOTKEY_CLEAR, &config.hotkeys.toggle_clear);
-    register_hotkey(hwnd, HOTKEY_PAUSE, &config.hotkeys.pause);
+    let hotkey_on = register_hotkey(hwnd, HOTKEY_CLEAR, &config.hotkeys.toggle_clear);
 
     let need_onboarding = !config.first_run_done;
-    let snap = Snapshot { mode: Mode::Idle, protecting: false, paused_left_ms: None };
+    let snap = Snapshot::idle();
     let mut tray = Tray::new(hwnd);
     tray.add(false, &tip(&snap));
     let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
@@ -225,7 +219,8 @@ pub fn run(
             snap,
             tray,
             taskbar_created,
-            last_report: None,
+            hotkey_on,
+            recording: false,
             onboarding_pending: need_onboarding,
         })
     });
@@ -242,15 +237,9 @@ pub fn run(
             DispatchMessageW(&msg);
         }
     }
-    popup::close();
-    menu::close();
-    settings::close();
-    onboarding::close_silent();
-    toast::close();
-    report::close();
+    close_all();
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CLEAR);
-        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PAUSE);
     }
     // 去掉托盘图标
     STATE.with(|c| c.borrow_mut().take());
@@ -259,9 +248,13 @@ pub fn run(
     }
 }
 
-/// 屏幕提示、战报的位置和停留时间（设置里改）。界面状态没起来时（测试）用默认值。
-fn popups() -> Popups {
-    with_state(|st| st.config.popups.clone()).unwrap_or_default()
+fn close_all() {
+    picker::close();
+    popup::close();
+    menu::close();
+    settings::close();
+    onboarding::close_silent();
+    toast::close();
 }
 
 fn with_state<R>(f: impl FnOnce(&mut UiState) -> R) -> Option<R> {
@@ -279,6 +272,17 @@ fn send_input(input: Input) {
 fn send_recover() {
     with_state(|st| {
         let _ = st.tx.send(Event::Recover);
+    });
+}
+
+/// 托盘菜单、S2 的「游戏模式」勾选：切换。共享中正在保护时打不开（core 会忽略，这里也不发）。
+fn toggle_game_mode() {
+    with_state(|st| {
+        let on = !st.snap.game();
+        if on && st.snap.locked {
+            return;
+        }
+        let _ = st.tx.send(Event::Input(Input::SetGameMode(on)));
     });
 }
 
@@ -312,59 +316,64 @@ fn open_settings() {
     }
 }
 
-fn open_last_report() {
-    let rep = with_state(|st| st.last_report.clone()).flatten();
-    report::show(rep);
+/// 老板键该不该注册着：不在录制、不在游戏模式。按需注册或注销。
+fn sync_hotkey() {
+    let Some((hwnd, want, on, combo)) = with_state(|st| {
+        (st.hwnd, !st.recording && !st.snap.game(), st.hotkey_on, st.config.hotkeys.toggle_clear.clone())
+    }) else {
+        return;
+    };
+    if want == on {
+        return;
+    }
+    let now_on = if want {
+        register_hotkey(hwnd, HOTKEY_CLEAR, &combo)
+    } else {
+        unsafe {
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CLEAR);
+        }
+        tracing::info!("老板键已暂时注销");
+        false
+    };
+    with_state(|st| st.hotkey_on = now_on);
 }
 
-/// 热键录制开始：临时注销两个全局热键，让已注册的组合键也能落进设置窗。
+/// 老板键录制开始：临时注销，让已注册的组合键也能落进设置窗。
 fn suspend_hotkeys() {
-    if let Some(hwnd) = with_state(|st| st.hwnd) {
-        unsafe {
-            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CLEAR);
-            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PAUSE);
-        }
-    }
+    with_state(|st| st.recording = true);
+    sync_hotkey();
 }
 
-/// 热键录制取消或窗口关闭：把当前配置的热键重新注册回来。
+/// 录制取消或窗口关闭：按当前配置重新注册（游戏模式中不注册）。
 fn resume_hotkeys() {
-    if let Some((hwnd, clear, pause)) =
-        with_state(|st| (st.hwnd, st.config.hotkeys.toggle_clear.clone(), st.config.hotkeys.pause.clone()))
-    {
-        unsafe {
-            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CLEAR);
-            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PAUSE);
-        }
-        register_hotkey(hwnd, HOTKEY_CLEAR, &clear);
-        register_hotkey(hwnd, HOTKEY_PAUSE, &pause);
-    }
+    with_state(|st| st.recording = false);
+    sync_hotkey();
 }
 
-/// 尝试应用录制好的新热键；注册失败（被别的程序占用）就恢复原热键并返回 false。
-fn try_apply_hotkey(slot: HotkeySlot, combo: &str) -> bool {
-    let Some((hwnd, old_clear, old_pause)) =
-        with_state(|st| (st.hwnd, st.config.hotkeys.toggle_clear.clone(), st.config.hotkeys.pause.clone()))
+/// 尝试应用录制好的新老板键；注册失败（被别的程序占用）就恢复原来的并返回 false。
+/// 游戏模式中只检查能不能注册，检查完先注销，退出游戏模式时再注册。
+fn try_apply_hotkey(combo: &str) -> bool {
+    let Some((hwnd, old, game)) = with_state(|st| (st.hwnd, st.config.hotkeys.toggle_clear.clone(), st.snap.game()))
     else {
         return false;
     };
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CLEAR);
-        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PAUSE);
     }
-    let (new_id, other_id, other_str) = match slot {
-        HotkeySlot::Clear => (HOTKEY_CLEAR, HOTKEY_PAUSE, old_pause.as_str()),
-        HotkeySlot::Pause => (HOTKEY_PAUSE, HOTKEY_CLEAR, old_clear.as_str()),
-    };
-    if register_hotkey(hwnd, new_id, combo) {
-        register_hotkey(hwnd, other_id, other_str);
-        true
-    } else {
-        // 恢复原来的热键
-        register_hotkey(hwnd, HOTKEY_CLEAR, &old_clear);
-        register_hotkey(hwnd, HOTKEY_PAUSE, &old_pause);
-        false
+    let ok = register_hotkey(hwnd, HOTKEY_CLEAR, combo);
+    if !ok {
+        register_hotkey(hwnd, HOTKEY_CLEAR, &old);
     }
+    if game {
+        unsafe {
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CLEAR);
+        }
+    }
+    with_state(|st| {
+        st.recording = false;
+        st.hotkey_on = !game;
+    });
+    ok
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -375,6 +384,50 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+fn on_state(hwnd: HWND, s: Snapshot) {
+    let share_like = s.share_like();
+    let state_out = with_state(|st| {
+        let entered_share = !st.snap.share_like() && share_like;
+        st.snap = s.clone();
+        let t = tip(&st.snap);
+        st.tray.update(st.snap.game(), &t);
+        if share_like && !st.config.first_run_done {
+            st.onboarding_pending = true;
+        }
+        let show_onboarding = !share_like && !st.config.first_run_done && st.onboarding_pending;
+        (entered_share, show_onboarding, st.config.clone(), st.base_rules.clone())
+    });
+    sync_hotkey();
+    let Some((entered_share, show_onboarding, cfg, rules)) = state_out else { return };
+    if share_like {
+        // 静默原则：共享期间不主动出浮层/引导
+        toast::close();
+        onboarding::close_silent();
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_ONBOARDING);
+        }
+        if entered_share {
+            // 共享开始那一刻，把已开着的 S2 / 右键菜单 / S3 / 选择框一律关掉
+            picker::close();
+            popup::close();
+            menu::close();
+            settings::close();
+            return;
+        }
+    }
+    // 共享中用户自己再打开的 S2 / S3 保持打开并实时刷新
+    popup::refresh(&s, &cfg);
+    settings::refresh(&s, &cfg);
+    menu::refresh(&s);
+    if !share_like {
+        onboarding::on_state(&s);
+        if show_onboarding && !onboarding::is_open() {
+            with_state(|st| st.onboarding_pending = false);
+            onboarding::open(cfg, rules);
+        }
+    }
+}
+
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     match msg {
         WM_CORE => {
@@ -382,74 +435,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let msgs: Vec<UiMsg> = with_state(|st| st.rx.try_iter().collect()).unwrap_or_default();
             for m in msgs {
                 match m {
-                    UiMsg::State(s) => {
-                        let share_like = s.share_like();
-                        let state_out = with_state(|st| {
-                            let entered_share = !st.snap.share_like() && share_like;
-                            st.snap = s.clone();
-                            let t = tip(&st.snap);
-                            st.tray.update(st.snap.paused(), &t);
-                            if share_like && !st.config.first_run_done {
-                                st.onboarding_pending = true;
-                            }
-                            let show_onboarding = !share_like && !st.config.first_run_done && st.onboarding_pending;
-                            (entered_share, show_onboarding, st.config.clone(), st.base_rules.clone())
-                        });
-                        if let Some((entered_share, show_onboarding, cfg, rules)) = state_out {
-                            if share_like {
-                                // 静默原则：共享期间不主动出浮层/引导
-                                toast::close();
-                                report::close();
-                                onboarding::close_silent();
-                                unsafe {
-                                    let _ = KillTimer(Some(hwnd), TIMER_REPORT);
-                                    let _ = KillTimer(Some(hwnd), TIMER_ONBOARDING);
-                                }
-                                if entered_share {
-                                    // 共享开始那一刻，把已开着的 S2 / 右键菜单 / S3 一律关掉
-                                    popup::close();
-                                    menu::close();
-                                    settings::close();
-                                } else {
-                                    // 共享中用户自己再打开的 S2 / S3 保持打开并实时刷新
-                                    popup::refresh(&s, &cfg);
-                                    settings::refresh(&s, &cfg);
-                                }
-                            } else {
-                                popup::refresh(&s, &cfg);
-                                settings::refresh(&s, &cfg);
-                                onboarding::on_state(&s);
-                                if show_onboarding && !onboarding::is_open() {
-                                    with_state(|st| st.onboarding_pending = false);
-                                    onboarding::open(cfg, rules);
-                                }
-                            }
-                        }
-                    }
+                    UiMsg::State(s) => on_state(hwnd, s),
                     // core 只在非共享时发提示。不能拿界面这边的状态再判断一次：
                     // core 的状态快照在同一批处理的最后才发，界面收到提示时可能还停在「共享中」
                     UiMsg::Toast { title, text } => toast::show(&title, &text),
-                    UiMsg::Report { report, show } => {
-                        with_state(|st| st.last_report = Some(report));
-                        if show {
-                            // 到点时再看是不是又在共享了
-                            unsafe {
-                                SetTimer(Some(hwnd), TIMER_REPORT, REPORT_DELAY_MS, None);
-                            }
-                        }
-                    }
                 }
-            }
-            Some(LRESULT(0))
-        }
-        WM_TIMER if wp.0 == TIMER_REPORT => {
-            unsafe {
-                let _ = KillTimer(Some(hwnd), TIMER_REPORT);
-            }
-            // 到点时又在共享了就不出
-            let rep = with_state(|st| if st.snap.share_like() { None } else { st.last_report.clone() }).flatten();
-            if let Some(rep) = rep {
-                report::show(Some(rep));
             }
             Some(LRESULT(0))
         }
@@ -485,13 +475,8 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_HOTKEY => {
-            let input = match wp.0 as i32 {
-                HOTKEY_CLEAR => Some(Input::ToggleClear),
-                HOTKEY_PAUSE => Some(Input::TogglePause),
-                _ => None,
-            };
-            if let Some(i) = input {
-                with_state(|st| st.tx.send(Event::Input(i)));
+            if wp.0 as i32 == HOTKEY_CLEAR {
+                send_input(Input::ToggleClear);
             }
             Some(LRESULT(0))
         }
@@ -516,7 +501,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             with_state(|st| {
                 st.tray.lost();
                 let t = tip(&st.snap);
-                st.tray.update(st.snap.paused(), &t);
+                st.tray.update(st.snap.game(), &t);
             });
             Some(LRESULT(0))
         }

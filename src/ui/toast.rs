@@ -1,4 +1,5 @@
-//! S4 屏幕提示：右下角的小卡片，停 3.2 秒后淡出。非共享时的清场、恢复、复制战报时出。
+//! S4 屏幕提示：鼠标所在屏右下角的小卡片，停 3 秒后淡出。只在「窗口找回」完成后出，共享中不出；
+//! 清场和恢复不出任何提示（静默原则）。
 //!
 //! 样子照原型：300 宽，玻璃底 rgba(252,253,254,.94)，圆角 12，浮层阴影；左边薄荷浅底的盾牌对勾，
 //! 右边标题 14 粗体 + 副文 12。鼠标穿透，不抢焦点，防采集。共享开始时由 ui 关掉。
@@ -14,7 +15,6 @@ use super::anim::{self, EASE, POP, Tween};
 use super::gfx::{self, Gfx, R, SHADOW_TOAST, Text, theme};
 use super::icons;
 use super::layer::{self, Layer};
-use crate::store::config::PopupMonitor;
 use crate::win;
 
 const CLASS: windows::core::PCWSTR = w!("PingfengToast");
@@ -29,6 +29,8 @@ const BOTTOM: f32 = 12.0;
 /// 从出现到开始淡出
 const POP_MS: u64 = 320;
 const FADE_MS: u64 = 450;
+/// 停多久开始淡出
+const HOLD_MS: u32 = 3000;
 
 enum Phase {
     In(Tween),
@@ -106,8 +108,7 @@ fn build(title: &str, text: &str) -> Result<State> {
     let (win_w, win_h) = (WIDTH + 2.0 * side, top + c.h + bottom);
     let card = R::new(side, top, WIDTH, c.h);
 
-    let opts = super::popups();
-    let (work, dpi) = layer::popup_monitor(opts.monitor == PopupMonitor::Primary);
+    let (work, dpi) = layer::popup_monitor(false);
     let k = dpi / 96.0;
     let x = work.right - ((RIGHT + WIDTH + side) * k).round() as i32;
     let y = work.bottom - ((BOTTOM + c.h + top) * k).round() as i32;
@@ -117,7 +118,7 @@ fn build(title: &str, text: &str) -> Result<State> {
     layer.show();
     unsafe {
         SetTimer(Some(layer.hwnd), TIMER_ANIM, 16, None);
-        SetTimer(Some(layer.hwnd), TIMER_HOLD, opts.toast_seconds.max(1) * 1000, None);
+        SetTimer(Some(layer.hwnd), TIMER_HOLD, HOLD_MS, None);
     }
     Ok(State { layer, phase: Phase::In(Tween::new(win::now_ms(), POP_MS, POP)) })
 }

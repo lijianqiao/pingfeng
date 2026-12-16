@@ -4,7 +4,6 @@
     "warnTimeoutMs": 2000,
     "endGraceMs": 150,
     "intentMs": 1000,
-    "pauseMinutes": 60,
     "audioRescanMs": 500
   },
   "meetingApps": [
@@ -32,7 +31,10 @@
   ],
   "protectedApps": [
     { "id": "wechat", "name": "微信", "exe": ["Weixin.exe", "WeChat.exe"], "childExe": ["WeChatAppEx.exe"], "enabled": true },
-    { "id": "qq", "name": "QQ", "exe": ["QQ.exe"], "childExe": ["QQEX.exe"], "enabled": true }
+    { "id": "qq", "name": "QQ", "exe": ["QQ.exe"], "childExe": ["QQEX.exe"], "enabled": true },
+    { "id": "qianniu", "name": "淘宝/千牛", "exe": ["AliWorkBench.exe"], "enabled": true },
+    { "id": "cloudmusic", "name": "网易云音乐", "exe": ["cloudmusic.exe"], "enabled": false, "family": false },
+    { "id": "steam", "name": "Steam", "exe": ["steam.exe"], "childExe": ["steamwebhelper.exe"], "enabled": false, "family": true }
   ],
   "systemToasts": [
     {
@@ -45,5 +47,7 @@
     }
   ],
   "neverMute": ["Feishu.exe", "Lark.exe", "wemeetapp.exe", "WeMeet.exe", "DingTalk.exe", "ms-teams.exe", "Teams.exe", "Zoom.exe"],
-  "shellClasses": ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland"]
+  "shellClasses": ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland"],
+  "browsers": ["chrome.exe", "msedge.exe", "firefox.exe", "360se.exe", "QQBrowser.exe"],
+  "familyExclude": ["cmd.exe", "conhost.exe", "OpenConsole.exe", "WindowsTerminal.exe", "powershell.exe", "pwsh.exe", "explorer.exe", "WerFault.exe"]
 }

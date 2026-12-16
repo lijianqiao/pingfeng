@@ -26,6 +26,10 @@ pub struct Shared {
     pub mute_apps: AtomicBool,
     /// 严格模式：共享中任何情况都不放行
     pub strict: AtomicBool,
+    /// 现在可以放行：只在共享中（core 每处理完一批输入更新）。已清场时不放行
+    pub allow_release: AtomicBool,
+    /// 本轮清场藏起所有浏览器窗口（老板键清场且开了「藏全部浏览器」）
+    pub all_browsers: AtomicBool,
     /// 规则快照（黑名单改动时由 core 替换；热路径靠 rules_gen 判断是否需要克隆新 Arc）
     rules: RwLock<Arc<Rules>>,
     /// 规则代次号：每次黑名单更新加一，钩子和音频线程据此刷新本地缓存
@@ -44,6 +48,8 @@ impl Shared {
             hide_popups: AtomicBool::new(true),
             mute_apps: AtomicBool::new(true),
             strict: AtomicBool::new(false),
+            allow_release: AtomicBool::new(false),
+            all_browsers: AtomicBool::new(false),
             rules: RwLock::new(Arc::new(rules)),
             rules_gen: AtomicU64::new(0),
             shell_classes,
@@ -88,12 +94,20 @@ impl Shared {
     pub fn mute_apps(&self) -> bool {
         self.mute_apps.load(Ordering::Acquire)
     }
+
+    pub fn allow_release(&self) -> bool {
+        self.allow_release.load(Ordering::Acquire)
+    }
+
+    pub fn all_browsers(&self) -> bool {
+        self.all_browsers.load(Ordering::Acquire)
+    }
 }
 
 /// 投给 core 线程的事件。
 #[derive(Debug)]
 pub enum Event {
-    /// 交给状态机的输入（共享信号、热键）
+    /// 交给状态机的输入（共享信号、老板键、游戏模式）
     Input(Input),
     /// 快路径已隐藏一个窗口（钩子线程隐藏后才发，core 负责补记恢复日志）
     FastHidden { rec: WindowRecord, latency_ms: u32 },
@@ -107,84 +121,57 @@ pub enum Event {
     AudioMuted { programs: Vec<String> },
     /// 界面改了配置（core 负责存盘、生效）
     Config(Box<Config>),
-    /// 托盘右键菜单「窗口找回」
+    /// 托盘右键菜单 / 弹窗「窗口找回」
     Recover,
     /// 退出：恢复全部后结束
     Quit,
 }
 
-/// core 推给界面的状态快照（托盘状态词、图标颜色、菜单文字）。
+/// core 推给界面的状态快照（托盘状态词、图标颜色、菜单和按钮能不能点）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub mode: Mode,
     pub protecting: bool,
-    /// 暂停还剩多少毫秒
-    pub paused_left_ms: Option<u64>,
+    /// 正在共享（含游戏模式下记着的共享）
+    pub sharing: bool,
+    /// 共享中正在保护：老板键、立即清场、游戏模式都不可用
+    pub locked: bool,
 }
 
 impl Snapshot {
+    pub fn idle() -> Snapshot {
+        Snapshot { mode: Mode::Idle, protecting: false, sharing: false, locked: false }
+    }
+
     /// 和共享有关（预警、共享中、未清场）：这时不能主动出任何界面
     pub fn share_like(&self) -> bool {
-        matches!(self.mode, Mode::Warning | Mode::Sharing | Mode::Unguarded)
+        self.sharing || matches!(self.mode, Mode::Warning | Mode::Sharing | Mode::Unguarded)
     }
 
-    /// 原型的托盘状态词。
+    pub fn game(&self) -> bool {
+        self.mode == Mode::Game
+    }
+
+    /// 托盘状态词（系统设计「界面层 · 托盘状态词」）。
     pub fn status_word(&self) -> &'static str {
         match self.mode {
-            Mode::Idle => "守护中",
+            Mode::Idle => "待命",
             Mode::Manual => "已清场",
-            Mode::Warning | Mode::Sharing => "静默保护中",
+            Mode::Warning | Mode::Sharing => "共享保护中",
             Mode::Unguarded => "未清场",
-            Mode::Paused => "已暂停",
+            Mode::Game => "游戏模式",
         }
     }
-
-    pub fn paused(&self) -> bool {
-        self.paused_left_ms.is_some()
-    }
-}
-
-/// 战报里的一个被拦程序（显示它的图标）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BlockedApp {
-    /// 程序 exe 的完整路径
-    Exe(String),
-    /// Windows 系统通知横幅（不知道是哪个程序发的）
-    SystemToast,
-}
-
-/// 一次共享的战报（S5）。
-#[derive(Debug, Clone, Default)]
-pub struct Report {
-    /// 共享结束时的本地日期
-    pub month: u16,
-    pub day: u16,
-    pub duration_ms: u64,
-    /// 拦下的消息提示数：消息弹窗 + 系统通知横幅
-    pub blocked: u32,
-    pub windows: u32,
-    pub icons: u32,
-    /// 静音了几个程序
-    pub muted: u32,
-    /// 被拦消息所属的程序，按最近一次出现排序，最近的在后，最多 4 个
-    pub apps: Vec<BlockedApp>,
-    /// 没藏住的窗口数（第 4 阶段做）
-    pub leaked: u32,
 }
 
 /// core 发给界面线程的消息。发完 PostMessage(WM_CORE) 叫醒界面。
 #[derive(Debug)]
 pub enum UiMsg {
     State(Snapshot),
-    /// S4 屏幕提示（core 只在非共享时发）
+    /// S4 屏幕提示（只在「窗口找回」完成后，且不在共享中）
     Toast {
         title: String,
         text: String,
-    },
-    /// 一次共享结束的战报。show：要不要 1.5 秒后自动弹出（会后战报开关）
-    Report {
-        report: Report,
-        show: bool,
     },
 }
 
@@ -196,7 +183,7 @@ pub const WM_CORE: u32 = 0x8000 + 1;
 pub enum AudioCmd {
     Mute,
     Unmute,
-    /// 手动清场中黑名单改了：按新规则当场补静音、取消已不在名单里的程序的静音
+    /// 已清场中名单改了：按新规则当场补静音、取消已不在名单里的程序的静音
     Rules,
     Quit,
 }

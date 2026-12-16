@@ -15,8 +15,8 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, MSG, OBJID_WINDOW,
-    PM_NOREMOVE, PeekMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_USER,
+    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW,
+    MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_USER,
 };
 
 use super::share::ShareDetector;
@@ -40,6 +40,9 @@ thread_local! {
     static PENDING: RefCell<VecDeque<(HWND, u32, u32)>> = const { RefCell::new(VecDeque::new()) };
 }
 
+/// 回调入口不借 STATE 就能读快路径开关（过滤 NAMECHANGE 用）
+static GUARD_SHARED: std::sync::OnceLock<Arc<Shared>> = std::sync::OnceLock::new();
+
 unsafe extern "system" fn on_event(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -50,6 +53,10 @@ unsafe extern "system" fn on_event(
     event_time: u32,
 ) {
     if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
+        return;
+    }
+    // 标题变化非常多，只在保护中才看（浏览器切到命中关键词的标签）
+    if event == EVENT_OBJECT_NAMECHANGE && !GUARD_SHARED.get().is_some_and(|s| s.guard_active()) {
         return;
     }
     // 只看顶层窗口；销毁时窗口可能已经没了父子关系，直接放过去按句柄判断
@@ -72,6 +79,9 @@ fn handle(st: &mut HookState, hwnd: HWND, event: u32, event_time: u32) {
     if st.guard.sync(&st.shared) {
         st.classifier.clear();
     }
+    if event == EVENT_OBJECT_NAMECHANGE && !st.shared.guard_active() {
+        return;
+    }
     let rg = st.shared.rules_gen();
     if rg != st.rules_gen {
         st.rules = st.shared.rules();
@@ -83,7 +93,9 @@ fn handle(st: &mut HookState, hwnd: HWND, event: u32, event_time: u32) {
     let info = info.as_deref();
 
     // 销毁事件拿不到 pid，只对 CREATE/SHOW/HIDE 以外的情况按句柄处理
-    if let Some(input) = st.share.on_event(&st.rules, event, hwnd, info) {
+    if event != EVENT_OBJECT_NAMECHANGE
+        && let Some(input) = st.share.on_event(&st.rules, event, hwnd, info)
+    {
         let _ = st.tx.send(Event::Input(input));
     }
     if event == EVENT_OBJECT_CREATE {
@@ -103,6 +115,7 @@ pub fn spawn(shared: Arc<Shared>, tx: Sender<Event>) -> std::io::Result<(JoinHan
             let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
             let _ = id_tx.send(GetCurrentThreadId());
         }
+        let _ = GUARD_SHARED.set(shared.clone());
         let rules = shared.rules();
         let rules_gen = shared.rules_gen();
         let mut st = HookState {
@@ -137,6 +150,8 @@ pub fn spawn(shared: Arc<Shared>, tx: Sender<Event>) -> std::io::Result<(JoinHan
                 ),
                 // 去掉云隐（DWM 重新画出窗口）：系统通知横幅第一次出现时只有这个事件，没有 SHOW
                 SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(on_event), 0, 0, flags),
+                // 标题变化：浏览器切标签
+                SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(on_event), 0, 0, flags),
             ]
         };
         if hooks.iter().any(|h| h.0.is_null()) {

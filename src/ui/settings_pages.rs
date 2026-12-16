@@ -1,4 +1,4 @@
-//! S3 设置窗 6 个页面的排版、绘制和点击区域计算。
+//! S3 设置窗 5 个页面（概览、隐藏名单、网页关键词、触发方式、关于）的排版、绘制和点击区域计算。
 //!
 //! 画一页只依赖 `&ID2D1RenderTarget` 和 `&Gfx`，真实窗口（ID2D1HwndRenderTarget）与
 //! 离屏预览（WIC + ID2D1DeviceContext）共用同一套函数。
@@ -14,7 +14,7 @@ use super::icons::{self, Icon};
 use super::widgets::{self, KEYCAP_H, LIST_ROW_H, NAV_ITEM_H, PILL_H, ScrollView, TOGGLE_H, TOGGLE_W, ToggleAnims};
 use crate::core::Snapshot;
 use crate::core::machine::Mode;
-use crate::store::config::{Config, Hotkey, PopupMonitor};
+use crate::store::config::{Config, Hotkey};
 use crate::store::rules::Rules;
 
 pub const WIN_W: f32 = 820.0;
@@ -27,15 +27,8 @@ pub enum Tab {
     Home,
     Blacklist,
     Keywords,
-    Hotkeys,
-    Meetings,
+    Triggers,
     About,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HotkeySlot {
-    Clear,
-    Pause,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,27 +36,28 @@ pub enum HitTarget {
     Close,
     Tab(Tab),
     // 概览页开关
-    FeatIcons,
     FeatNotif,
     FeatAudio,
-    FeatReport,
-    FeatWhole,
+    FeatIcons,
     Autostart,
-    // 提示与战报分段选择
-    PopupMonitor(PopupMonitor),
-    ToastSeconds(u32),
-    ReportSeconds(u32),
-    // 黑名单
+    /// 「清场后切到」：打开窗口选择框
+    SwitchTo,
+    // 隐藏名单
     ToggleBuiltin(String),
+    FamilyBuiltin(String),
     ToggleCustom(usize),
+    FamilyCustom(usize),
     RemoveCustom(usize),
     AddApp,
-    // 关键词
+    AddFromWindows,
+    AddExe,
+    // 网页关键词
+    HideAllBrowsers,
     RemoveKeyword(usize),
     StartKeywordInput,
-    // 热键
-    RecordHotkey(HotkeySlot),
-    // 会议软件
+    // 触发方式
+    RecordHotkey,
+    ShareAuto,
     ToggleMeeting(String),
     // 关于
     CheckUpdate,
@@ -79,6 +73,13 @@ pub struct FrameOut {
     pub animating: bool,
 }
 
+/// 网页关键词页的实时预览：最前面的浏览器窗口标题，和它现在会不会被藏。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KwPreview {
+    pub title: String,
+    pub hide: bool,
+}
+
 /// 绘制设置窗所需的状态视图（窗口和离屏预览共用）。
 pub struct View<'a> {
     pub tab: Tab,
@@ -90,9 +91,15 @@ pub struct View<'a> {
     pub scroll: &'a mut ScrollView,
     pub hover: Option<HitTarget>,
     pub kw_editing: bool,
+    /// 隐藏名单页「＋ 添加程序」展开了两个选项
+    pub add_open: bool,
     pub blacklist_err: Option<&'a str>,
-    pub recording: Option<HotkeySlot>,
-    pub hotkey_err: Option<(HotkeySlot, &'a str)>,
+    /// 实时预览；None：现在没有打开的浏览器窗口
+    pub kw_preview: Option<&'a KwPreview>,
+    /// 正以管理员身份运行、屏风藏不了的名单程序 id
+    pub elevated: &'a [String],
+    pub recording: bool,
+    pub hotkey_err: Option<&'a str>,
     pub licenses_open: bool,
     pub mica: bool,
     pub now: u64,
@@ -111,6 +118,11 @@ const LICENSES: &[(&str, &str)] = &[
     ("windows / windows-core / windows-numerics", "MIT OR Apache-2.0"),
 ];
 
+/// 老板键的显示写法：「Ctrl+Alt+H」→「Ctrl Alt H」
+pub fn hotkey_label(raw: &str) -> String {
+    Hotkey::parse(raw).map(|k| k.format()).unwrap_or_else(|| raw.to_string()).replace('+', " ")
+}
+
 pub fn paint_window(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>) -> FrameOut {
     let mut hits: Vec<(R, HitTarget)> = Vec::new();
     let mut animating = false;
@@ -126,21 +138,15 @@ pub fn paint_window(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>) -> FrameO
                 0.0,
                 gfx::rgba(theme::SETTINGS_BG, 0.55),
             );
-            gfx::fill_rrect(
-                rt,
-                R::new(SIDEBAR_W, TITLE_H, WIN_W - SIDEBAR_W, WIN_H - TITLE_H),
-                0.0,
-                gfx::rgb(theme::SETTINGS_BG),
-            );
         } else {
             rt.Clear(Some(&gfx::rgb(theme::PAGE)));
-            gfx::fill_rrect(
-                rt,
-                R::new(SIDEBAR_W, TITLE_H, WIN_W - SIDEBAR_W, WIN_H - TITLE_H),
-                0.0,
-                gfx::rgb(theme::SETTINGS_BG),
-            );
         }
+        gfx::fill_rrect(
+            rt,
+            R::new(SIDEBAR_W, TITLE_H, WIN_W - SIDEBAR_W, WIN_H - TITLE_H),
+            0.0,
+            gfx::rgb(theme::SETTINGS_BG),
+        );
     }
 
     // 标题栏（高 40）
@@ -187,8 +193,7 @@ pub fn paint_window(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>) -> FrameO
             Tab::Home => paint_home(rt, g, v, &mut p),
             Tab::Blacklist => paint_blacklist(rt, g, v, &mut p),
             Tab::Keywords => paint_keywords(rt, g, v, &mut p),
-            Tab::Hotkeys => paint_hotkeys(rt, g, v, &mut p),
-            Tab::Meetings => paint_meetings(rt, g, v, &mut p),
+            Tab::Triggers => paint_triggers(rt, g, v, &mut p),
             Tab::About => paint_about(rt, g, v, &mut p),
         };
         content_h = (end_y - TITLE_H) + 24.0;
@@ -217,13 +222,18 @@ pub fn paint_window(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>) -> FrameO
     FrameOut { hits, kw_edit_rect, animating }
 }
 
-fn paint_sidebar(rt: &ID2D1RenderTarget, g: &Gfx, v: &View<'_>, hits: &mut Vec<(R, HitTarget)>) {
-    // 品牌头
-    let (tint, shield_c, status_c) = match v.snap.mode {
-        Mode::Paused => (theme::NEUTRAL_TINT, theme::DISABLED, theme::TEXT3),
+/// 状态对应的底色、盾牌色、文字色
+fn status_colors(mode: Mode) -> (u32, u32, u32) {
+    match mode {
+        Mode::Game => (theme::NEUTRAL_TINT, theme::DISABLED, theme::TEXT3),
         Mode::Unguarded => (theme::DANGER_BG, theme::DANGER_FG, theme::DANGER_FG),
         _ => (theme::BRAND_TINT, theme::BRAND, theme::BRAND_INK),
-    };
+    }
+}
+
+fn paint_sidebar(rt: &ID2D1RenderTarget, g: &Gfx, v: &View<'_>, hits: &mut Vec<(R, HitTarget)>) {
+    // 品牌头
+    let (tint, shield_c, status_c) = status_colors(v.snap.mode);
     let ib = R::new(20.0, TITLE_H + 8.0, 40.0, 40.0);
     gfx::fill_rrect(rt, ib, 12.0, gfx::rgb(tint));
     g.fill_icon(rt, &icons::SHIELD, (ib.x + 9.0, ib.y + 9.0), 22.0, shield_c);
@@ -236,12 +246,11 @@ fn paint_sidebar(rt: &ID2D1RenderTarget, g: &Gfx, v: &View<'_>, hits: &mut Vec<(
         gfx::draw_text(rt, &st, ib.right() + 10.0, ty + name.h + 2.0, status_c);
     }
 
-    let tabs: [(Tab, &Icon, &str); 5] = [
+    let tabs: [(Tab, &Icon, &str); 4] = [
         (Tab::Home, &icons::HOME, "概览"),
-        (Tab::Blacklist, &icons::APP_WIN, "黑名单"),
-        (Tab::Keywords, &icons::KEYWORDS, "关键词"),
-        (Tab::Hotkeys, &icons::KEYBOARD, "热键"),
-        (Tab::Meetings, &icons::VIDEO, "会议软件"),
+        (Tab::Blacklist, &icons::APP_WIN, "隐藏名单"),
+        (Tab::Keywords, &icons::KEYWORDS, "网页关键词"),
+        (Tab::Triggers, &icons::KEYBOARD, "触发方式"),
     ];
     let mut y = TITLE_H + 64.0;
     for (tab, icon, label) in tabs {
@@ -282,35 +291,95 @@ fn draw_page_title(rt: &ID2D1RenderTarget, g: &Gfx, x: f32, y: f32, title: &str)
     y + 44.0
 }
 
+/// 分组小标题，返回下一行的 y
+fn draw_section(rt: &ID2D1RenderTarget, g: &Gfx, x: f32, y: f32, title: &str) -> f32 {
+    if let Ok(sec) = g.text(title, 12.0, theme::W_SEMIBOLD, 0.0) {
+        gfx::draw_text(rt, &sec, x + 2.0, y, theme::TEXT3);
+        return y + sec.h + 8.0;
+    }
+    y + 24.0
+}
+
+/// 行下面的一行灰色小字说明，返回下一行的 y
+fn draw_note(rt: &ID2D1RenderTarget, g: &Gfx, x: f32, y: f32, w: f32, text: &str) -> f32 {
+    if let Ok(t) = g.text_wrap(text, 12.0, theme::W_REGULAR, w - 4.0) {
+        gfx::draw_text(rt, &t, x + 2.0, y, theme::TEXT3);
+        return y + t.h + 10.0;
+    }
+    y + 22.0
+}
+
+/// 一行开关的内容
+struct ToggleRow<'a> {
+    icon: Option<&'a Icon>,
+    label: &'a str,
+    /// 文字下面的灰色小字
+    sub: Option<&'a str>,
+    on: bool,
+    id: &'a str,
+    disabled: bool,
+}
+
+/// 一行开关：图标（可选）+ 文字（+ 小字）+ 右侧开关。
+fn toggle_row(
+    rt: &ID2D1RenderTarget,
+    g: &Gfx,
+    v: &mut View<'_>,
+    animating: &mut bool,
+    r: R,
+    row: ToggleRow<'_>,
+    target: &HitTarget,
+) {
+    let ToggleRow { icon, label, sub, on, id, disabled } = row;
+    let hover = !disabled && v.hover.as_ref() == Some(target);
+    widgets::draw_list_row(rt, r, None, hover);
+    let mut lx = r.x + 16.0;
+    if let Some(icon) = icon {
+        g.stroke_icon(rt, icon, (r.x + 16.0, r.y + (r.h - 20.0) / 2.0), 20.0, theme::TEXT2, 1.8);
+        lx = r.x + 52.0;
+    }
+    let fg = if disabled { theme::DISABLED } else { theme::TEXT1 };
+    if let Ok(t) = g.text(label, 14.0, theme::W_REGULAR, 0.0) {
+        match sub.and_then(|s| g.text(s, 12.0, theme::W_REGULAR, 0.0).ok()) {
+            Some(st) => {
+                let th = t.h + 2.0 + st.h;
+                let ty = r.y + (r.h - th) / 2.0;
+                gfx::draw_text(rt, &t, lx, ty, fg);
+                gfx::draw_text(rt, &st, lx, ty + t.h + 2.0, theme::TEXT3);
+            }
+            None => gfx::draw_text(rt, &t, lx, r.y + (r.h - t.h) / 2.0, fg),
+        }
+    }
+    let tr = R::new(r.right() - 16.0 - TOGGLE_W, r.y + (r.h - TOGGLE_H) / 2.0, TOGGLE_W, TOGGLE_H);
+    let (prog, started) = v.toggles.sync(id, on, v.now);
+    *animating |= started;
+    widgets::draw_toggle(rt, tr, prog);
+    if disabled {
+        // 灰掉：盖一层半透明白
+        gfx::fill_rrect(rt, tr.inflate(1.0), TOGGLE_H / 2.0 + 1.0, gfx::rgba(theme::CARD, 0.6));
+    }
+}
+
 fn paint_home(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut PageCtx<'_>) -> f32 {
     let (x, mut y, w) = (p.x, p.y, p.w);
-    let hits = &mut *p.hits;
-    let animating = &mut *p.animating;
     y = draw_page_title(rt, g, x, y, "概览");
 
-    // 顶部三格：1.3fr : 1fr : 1fr，间距 10
-    let gap = 10.0;
-    let unit = (w - 2.0 * gap) / 3.3;
-    let w0 = (unit * 1.3).round();
-    let w1 = unit.round();
-    let w2 = w - w0 - w1 - 2.0 * gap;
+    // 状态卡（薄荷浅底 + 大盾牌 + 状态词 + 一句说明）
     let card_h = 86.0;
-
-    // 状态卡（薄荷浅底 + 大盾牌 + 状态词 + 副文）
-    let (card_bg, shield_c, sub_c) = match v.snap.mode {
-        Mode::Paused => (theme::NEUTRAL_TINT, theme::DISABLED, theme::TEXT3),
-        Mode::Unguarded => (theme::DANGER_BG, theme::DANGER_FG, theme::DANGER_FG),
-        _ => (theme::BRAND_TINT, theme::BRAND, theme::BRAND_INK),
-    };
-    let s_rect = R::new(x, y, w0, card_h);
+    let (card_bg, shield_c, sub_c) = status_colors(v.snap.mode);
+    let s_rect = R::new(x, y, w, card_h);
     gfx::fill_rrect(rt, s_rect, 12.0, gfx::rgb(card_bg));
     g.fill_icon(rt, &icons::SHIELD, (s_rect.x + 18.0, s_rect.y + (card_h - 46.0) / 2.0), 46.0, shield_c);
-    if !v.snap.paused() && v.snap.mode != Mode::Unguarded {
+    if !matches!(v.snap.mode, Mode::Game | Mode::Unguarded) {
         g.stroke_icon(rt, &icons::CHECK, (s_rect.x + 18.0, s_rect.y + (card_h - 46.0) / 2.0), 46.0, 0xFFFFFF, 2.4);
     }
-    let sub = match v.snap.paused_left_ms {
-        Some(ms) if v.snap.paused() => format!("{} 分钟后恢复", (ms / 60_000).max(1)),
-        _ => "共享即清场".to_string(),
+    let hk = hotkey_label(&v.config.hotkeys.toggle_clear);
+    let sub = match v.snap.mode {
+        Mode::Idle => format!("按 {hk} 清场"),
+        Mode::Manual => format!("再按 {hk} 恢复"),
+        Mode::Warning | Mode::Sharing => "共享结束后自动恢复".to_string(),
+        Mode::Unguarded => "这次共享没有清场".to_string(),
+        Mode::Game => "游戏模式中，屏风不会动".to_string(),
     };
     if let (Ok(t1), Ok(t2)) =
         (g.text(v.snap.status_word(), 18.0, theme::W_BOLD, 0.0), g.text(&sub, 12.0, theme::W_REGULAR, 0.0))
@@ -320,109 +389,104 @@ fn paint_home(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut PageCtx
         gfx::draw_text(rt, &t1, s_rect.x + 78.0, ty, theme::TEXT1);
         gfx::draw_text(rt, &t2, s_rect.x + 78.0, ty + t1.h + 3.0, sub_c);
     }
-
-    // 累计拦截、守护会议（第 4 阶段接统计，本阶段显示 0）
-    widgets::draw_stat_card(rt, g, R::new(x + w0 + gap, y, w1, card_h), "0", "累计拦截");
-    widgets::draw_stat_card(rt, g, R::new(x + w0 + w1 + 2.0 * gap, y, w2, card_h), "0", "守护会议");
     y += card_h + 14.0;
 
-    // 6 个功能开关
-    let rows: [(&str, &Icon, &str, bool, HitTarget); 6] = [
-        ("home:icons", &icons::MONITOR, "隐藏桌面图标", v.config.features.hide_desktop_icons, HitTarget::FeatIcons),
-        ("home:notif", &icons::BELL_OFF, "静默拦截通知", v.config.features.mute_notifications, HitTarget::FeatNotif),
-        ("home:audio", &icons::MUTE, "静音黑名单程序", v.config.features.mute_apps, HitTarget::FeatAudio),
-        ("home:report", &icons::BAR_CHART, "会后战报", v.config.features.post_meeting_report, HitTarget::FeatReport),
-        ("home:whole", &icons::SCREEN_WARN, "整屏共享提醒", v.config.features.whole_screen_tip, HitTarget::FeatWhole),
-        ("home:boot", &icons::POWER, "开机启动", v.config.autostart, HitTarget::Autostart),
+    let f = &v.config.features;
+    let row = |id, icon, label, sub, on| ToggleRow { icon: Some(icon), label, sub, on, id, disabled: false };
+    let rows = [
+        (
+            row("home:notif", &icons::BELL_OFF, "藏新消息", Some("弹窗、预览、系统通知横幅"), f.mute_notifications),
+            HitTarget::FeatNotif,
+        ),
+        (row("home:audio", &icons::MUTE, "静音名单程序", None, f.mute_apps), HitTarget::FeatAudio),
+        (row("home:icons", &icons::MONITOR, "隐藏桌面图标", None, f.hide_desktop_icons), HitTarget::FeatIcons),
+        (row("home:boot", &icons::POWER, "开机启动", None, v.config.autostart), HitTarget::Autostart),
     ];
-    for (id, icon, label, on, target) in rows {
+    for (row, target) in rows {
         let r = R::new(x, y, w, LIST_ROW_H);
-        let hover = v.hover.as_ref() == Some(&target);
-        widgets::draw_list_row(rt, r, None, hover);
-        g.stroke_icon(rt, icon, (r.x + 16.0, r.y + (r.h - 20.0) / 2.0), 20.0, theme::TEXT2, 1.8);
-        if let Ok(t) = g.text(label, 14.0, theme::W_REGULAR, 0.0) {
-            gfx::draw_text(rt, &t, r.x + 52.0, r.y + (r.h - t.h) / 2.0, theme::TEXT1);
-        }
-        let tr = R::new(r.right() - 16.0 - TOGGLE_W, r.y + (r.h - TOGGLE_H) / 2.0, TOGGLE_W, TOGGLE_H);
-        let (prog, started) = v.toggles.sync(id, on, v.now);
-        *animating |= started;
-        widgets::draw_toggle(rt, tr, prog);
-        hits.push((r, target));
+        toggle_row(rt, g, v, p.animating, r, row, &target);
+        p.hits.push((r, target));
         y += LIST_ROW_H + 8.0;
     }
 
-    // 提示与战报一组
-    y += 8.0;
-    if let Ok(sec) = g.text("提示与战报", 12.0, theme::W_SEMIBOLD, 0.0) {
-        gfx::draw_text(rt, &sec, x + 2.0, y, theme::TEXT3);
-        y += sec.h + 8.0;
-    }
-
-    // 出现在
+    // 清场后切到：不切 / 选一个程序
     let r = R::new(x, y, w, LIST_ROW_H);
-    widgets::draw_list_row(rt, r, None, false);
-    if let Ok(t) = g.text("出现在", 14.0, theme::W_REGULAR, 0.0) {
-        gfx::draw_text(rt, &t, r.x + 16.0, r.y + (r.h - t.h) / 2.0, theme::TEXT1);
+    widgets::draw_list_row(rt, r, None, v.hover == Some(HitTarget::SwitchTo));
+    g.stroke_icon(rt, &icons::ARROW_RIGHT, (r.x + 16.0, r.y + (r.h - 20.0) / 2.0), 20.0, theme::TEXT2, 1.8);
+    if let Ok(t) = g.text("清场后切到", 14.0, theme::W_REGULAR, 0.0) {
+        gfx::draw_text(rt, &t, r.x + 52.0, r.y + (r.h - t.h) / 2.0, theme::TEXT1);
     }
-    let mon_opts = ["鼠标所在屏", "主显示器"];
-    let mon_rects = widgets::layout_segmented(g, &mon_opts, r.right() - 16.0, r.y + r.h / 2.0);
-    let mon_sel = if v.config.popups.monitor == PopupMonitor::Primary { 1 } else { 0 };
-    let mon_hov = match v.hover {
-        Some(HitTarget::PopupMonitor(PopupMonitor::Cursor)) => Some(0),
-        Some(HitTarget::PopupMonitor(PopupMonitor::Primary)) => Some(1),
-        _ => None,
-    };
-    widgets::draw_segmented(rt, g, &mon_opts, &mon_rects, mon_sel, mon_hov);
-    hits.push((mon_rects[0], HitTarget::PopupMonitor(PopupMonitor::Cursor)));
-    hits.push((mon_rects[1], HitTarget::PopupMonitor(PopupMonitor::Primary)));
-    y += LIST_ROW_H + 8.0;
+    let value = v.config.switch_to.as_ref().map_or("不切", |s| s.name.as_str());
+    let chev_x = r.right() - 16.0 - 14.0;
+    g.stroke_icon(rt, &icons::CHEVRON_RIGHT, (chev_x, r.y + (r.h - 14.0) / 2.0), 14.0, theme::MUTED_TEXT, 2.0);
+    let mut vx = chev_x - 8.0;
+    if let Ok(t) = g.text_clipped(value, 13.0, theme::W_REGULAR, w * 0.45) {
+        vx -= t.w;
+        gfx::draw_text(rt, &t, vx, r.y + (r.h - t.h) / 2.0, theme::TEXT2);
+    }
+    if let Some(s) = &v.config.switch_to {
+        let key = format!("switch:{}", s.exe.to_ascii_lowercase());
+        draw_app_icon(
+            rt,
+            g,
+            R::new(vx - 8.0 - 20.0, r.y + (r.h - 20.0) / 2.0, 20.0, 20.0),
+            v.app_icons.get(&key),
+            &icons::APP_WIN,
+        );
+    }
+    p.hits.push((r, HitTarget::SwitchTo));
+    y += LIST_ROW_H + 6.0;
+    y = draw_note(rt, g, x, y, w, "老板键清场后把这个程序切到最前面；它没开着就不切，不会替你启动。");
+    y
+}
 
-    // 屏幕提示停留
-    let r = R::new(x, y, w, LIST_ROW_H);
-    widgets::draw_list_row(rt, r, None, false);
-    if let Ok(t) = g.text("屏幕提示停留", 14.0, theme::W_REGULAR, 0.0) {
-        gfx::draw_text(rt, &t, r.x + 16.0, r.y + (r.h - t.h) / 2.0, theme::TEXT1);
+/// 隐藏名单一行右侧的「☐ 整套」勾选框，返回点击区域。
+fn draw_family(rt: &ID2D1RenderTarget, g: &Gfx, right: f32, cy: f32, on: bool, hover: bool) -> R {
+    let Ok(t) = g.text("整套", 12.0, theme::W_REGULAR, 0.0) else { return R::default() };
+    let w = 14.0 + 6.0 + t.w + 12.0;
+    let r = R::new(right - w, cy - 14.0, w, 28.0);
+    if hover {
+        gfx::fill_rrect(rt, r, 6.0, gfx::rgba(theme::TEXT1, 0.05));
     }
-    let toast_vals = [2u32, 3, 5];
-    let toast_opts = ["2 秒", "3 秒", "5 秒"];
-    let toast_rects = widgets::layout_segmented(g, &toast_opts, r.right() - 16.0, r.y + r.h / 2.0);
-    let toast_sel = toast_vals.iter().position(|&s| s == v.config.popups.toast_seconds).unwrap_or(1);
-    let toast_hov = match v.hover {
-        Some(HitTarget::ToastSeconds(s)) => toast_vals.iter().position(|&x| x == s),
-        _ => None,
-    };
-    widgets::draw_segmented(rt, g, &toast_opts, &toast_rects, toast_sel, toast_hov);
-    for (sr, val) in toast_rects.into_iter().zip(toast_vals) {
-        hits.push((sr, HitTarget::ToastSeconds(val)));
-    }
-    y += LIST_ROW_H + 8.0;
+    widgets::draw_checkbox(rt, g, R::new(r.x + 6.0, cy - 7.0, 14.0, 14.0), on, false);
+    gfx::draw_text(rt, &t, r.x + 6.0 + 14.0 + 6.0, cy - t.h / 2.0, theme::TEXT2);
+    r
+}
 
-    // 战报自动关闭
-    let r = R::new(x, y, w, LIST_ROW_H);
-    widgets::draw_list_row(rt, r, None, false);
-    if let Ok(t) = g.text("战报自动关闭", 14.0, theme::W_REGULAR, 0.0) {
-        gfx::draw_text(rt, &t, r.x + 16.0, r.y + (r.h - t.h) / 2.0, theme::TEXT1);
+/// 名称 + 下面一行小字（exe），垂直居中
+/// 程序名 + 下面一行小字（文字和颜色）
+fn draw_name(rt: &ID2D1RenderTarget, g: &Gfx, x: f32, r: R, name: &str, sub: Option<(&str, u32)>, max_w: f32) {
+    let Ok(n) = g.text_clipped(name, 14.0, theme::W_REGULAR, max_w) else { return };
+    let color = sub.map_or(theme::TEXT3, |(_, c)| c);
+    let sub = sub.map(|(s, _)| s);
+    match sub.and_then(|s| g.text_clipped(s, 11.0, theme::W_REGULAR, max_w).ok()) {
+        Some(e) => {
+            let th = n.h + 2.0 + e.h;
+            let ty = r.y + (r.h - th) / 2.0;
+            gfx::draw_text(rt, &n, x, ty, theme::TEXT1);
+            gfx::draw_text(rt, &e, x, ty + n.h + 2.0, color);
+        }
+        None => gfx::draw_text(rt, &n, x, r.y + (r.h - n.h) / 2.0, theme::TEXT1),
     }
-    let rep_vals = [5u32, 8, 15, 0];
-    let rep_opts = ["5 秒", "8 秒", "15 秒", "不自动关闭"];
-    let rep_rects = widgets::layout_segmented(g, &rep_opts, r.right() - 16.0, r.y + r.h / 2.0);
-    let rep_sel = rep_vals.iter().position(|&s| s == v.config.popups.report_seconds).unwrap_or(1);
-    let rep_hov = match v.hover {
-        Some(HitTarget::ReportSeconds(s)) => rep_vals.iter().position(|&x| x == s),
-        _ => None,
-    };
-    widgets::draw_segmented(rt, g, &rep_opts, &rep_rects, rep_sel, rep_hov);
-    for (sr, val) in rep_rects.into_iter().zip(rep_vals) {
-        hits.push((sr, HitTarget::ReportSeconds(val)));
+}
+
+const ELEVATED_TIP: &str = "以管理员身份运行，屏风藏不了";
+
+/// 名单程序名下面那行小字：正以管理员身份运行的换成红色提示
+fn name_sub(sub: Option<&str>, elevated: bool) -> Option<(String, u32)> {
+    match (sub, elevated) {
+        (Some(s), true) => Some((format!("{s} · {ELEVATED_TIP}"), theme::DANGER_FG)),
+        (None, true) => Some((ELEVATED_TIP.to_string(), theme::DANGER_FG)),
+        (Some(s), false) => Some((s.to_string(), theme::TEXT3)),
+        (None, false) => None,
     }
-    y + LIST_ROW_H
 }
 
 fn paint_blacklist(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut PageCtx<'_>) -> f32 {
     let (x, mut y, w) = (p.x, p.y, p.w);
     let hits = &mut *p.hits;
     let animating = &mut *p.animating;
-    y = draw_page_title(rt, g, x, y, "黑名单");
+    y = draw_page_title(rt, g, x, y, "隐藏名单");
 
     // 内置程序（来自 rules/default.json 或本地覆盖）
     for app in &v.base_rules.protected_apps {
@@ -430,17 +494,17 @@ fn paint_blacklist(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut Pa
         let on = v.config.blacklist.get(&app.id).copied().unwrap_or(app.enabled);
         let target = HitTarget::ToggleBuiltin(app.id.clone());
         widgets::draw_list_row(rt, r, None, v.hover.as_ref() == Some(&target));
-        draw_app_icon(
-            rt,
-            g,
-            R::new(r.x + 16.0, r.y + (r.h - 32.0) / 2.0, 32.0, 32.0),
-            v.app_icons.get(&app.id),
-            &icons::APP_WIN,
-        );
-        if let Ok(t) = g.text_clipped(&app.name, 14.0, theme::W_REGULAR, w - 130.0) {
-            gfx::draw_text(rt, &t, r.x + 62.0, r.y + (r.h - t.h) / 2.0, theme::TEXT1);
-        }
+        let icon_r = R::new(r.x + 16.0, r.y + (r.h - 32.0) / 2.0, 32.0, 32.0);
+        draw_app_icon(rt, g, icon_r, v.app_icons.get(&app.id), &icons::APP_WIN);
+        let elevated = v.elevated.contains(&app.id);
+        let sub = name_sub(None, elevated);
+        draw_name(rt, g, r.x + 62.0, r, &app.name, sub.as_ref().map(|(s, c)| (s.as_str(), *c)), w - 220.0);
         let tr = R::new(r.right() - 16.0 - TOGGLE_W, r.y + (r.h - TOGGLE_H) / 2.0, TOGGLE_W, TOGGLE_H);
+        if let Some(fam) = v.config.builtin_family(app) {
+            let ft = HitTarget::FamilyBuiltin(app.id.clone());
+            let fr = draw_family(rt, g, tr.x - 12.0, r.y + r.h / 2.0, fam, v.hover.as_ref() == Some(&ft));
+            hits.push((fr, ft));
+        }
         let (prog, started) = v.toggles.sync(&format!("bl:{}", app.id), on, v.now);
         *animating |= started;
         widgets::draw_toggle(rt, tr, prog);
@@ -451,60 +515,71 @@ fn paint_blacklist(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut Pa
     // 用户自己添加的程序（可删）
     for (idx, app) in v.config.custom_apps.iter().enumerate() {
         let r = R::new(x, y, w, LIST_ROW_H);
-        let del_r = R::new(r.right() - 16.0 - TOGGLE_W - 10.0 - 28.0, r.y + (r.h - 28.0) / 2.0, 28.0, 28.0);
+        let tr = R::new(r.right() - 16.0 - TOGGLE_W, r.y + (r.h - TOGGLE_H) / 2.0, TOGGLE_W, TOGGLE_H);
+        let del_r = R::new(tr.x - 10.0 - 28.0, r.y + (r.h - 28.0) / 2.0, 28.0, 28.0);
         let del_target = HitTarget::RemoveCustom(idx);
         let tog_target = HitTarget::ToggleCustom(idx);
-        let row_hover = v.hover.as_ref() == Some(&tog_target);
-        widgets::draw_list_row(rt, r, None, row_hover);
+        let fam_target = HitTarget::FamilyCustom(idx);
+        widgets::draw_list_row(rt, r, None, v.hover.as_ref() == Some(&tog_target));
         let icon_key = format!("custom:{}", app.exe.to_ascii_lowercase());
-        draw_app_icon(
-            rt,
-            g,
-            R::new(r.x + 16.0, r.y + (r.h - 32.0) / 2.0, 32.0, 32.0),
-            v.app_icons.get(&icon_key),
-            &icons::APP_WIN,
-        );
-        if let Ok(name) = g.text_clipped(&app.name, 14.0, theme::W_REGULAR, w - 190.0) {
-            if let Ok(exe) = g.text_clipped(&app.exe, 11.0, theme::W_REGULAR, w - 190.0) {
-                let th = name.h + 2.0 + exe.h;
-                let ty = r.y + (r.h - th) / 2.0;
-                gfx::draw_text(rt, &name, r.x + 62.0, ty, theme::TEXT1);
-                gfx::draw_text(rt, &exe, r.x + 62.0, ty + name.h + 2.0, theme::TEXT3);
-            } else {
-                gfx::draw_text(rt, &name, r.x + 62.0, r.y + (r.h - name.h) / 2.0, theme::TEXT1);
-            }
-        }
+        let icon_r = R::new(r.x + 16.0, r.y + (r.h - 32.0) / 2.0, 32.0, 32.0);
+        draw_app_icon(rt, g, icon_r, v.app_icons.get(&icon_key), &icons::APP_WIN);
+        let elevated = v.elevated.contains(&icon_key);
+        let sub = name_sub(Some(&app.exe), elevated);
+        draw_name(rt, g, r.x + 62.0, r, &app.name, sub.as_ref().map(|(s, c)| (s.as_str(), *c)), w - 260.0);
+        let fr = draw_family(rt, g, del_r.x - 8.0, r.y + r.h / 2.0, app.family, v.hover.as_ref() == Some(&fam_target));
         // 删除按钮
-        if v.hover.as_ref() == Some(&del_target) {
+        let del_hover = v.hover.as_ref() == Some(&del_target);
+        if del_hover {
             gfx::fill_rrect(rt, del_r, 6.0, gfx::rgb(theme::DANGER_BG));
         }
-        let del_ic = if v.hover.as_ref() == Some(&del_target) { theme::DANGER_FG } else { theme::MUTED_TEXT };
+        let del_ic = if del_hover { theme::DANGER_FG } else { theme::MUTED_TEXT };
         g.stroke_icon(rt, &icons::TRASH, (del_r.x + 6.0, del_r.y + 6.0), 16.0, del_ic, 1.8);
 
-        let tr = R::new(r.right() - 16.0 - TOGGLE_W, r.y + (r.h - TOGGLE_H) / 2.0, TOGGLE_W, TOGGLE_H);
         let (prog, started) = v.toggles.sync(&icon_key, app.enabled, v.now);
         *animating |= started;
         widgets::draw_toggle(rt, tr, prog);
 
-        // 先放删除按钮（命中优先）再放整行切换
+        // 先放小按钮（命中优先）再放整行切换
         hits.push((del_r, del_target));
+        hits.push((fr, fam_target));
         hits.push((r, tog_target));
         y += LIST_ROW_H + 8.0;
     }
 
-    // 底部虚线框「＋ 添加程序」
-    let add_r = R::new(x, y, w, 48.0);
-    if v.hover == Some(HitTarget::AddApp) {
-        gfx::fill_rrect(rt, add_r, 10.0, gfx::rgb(theme::BRAND_TINT2));
+    // 底部虚线框「＋ 添加程序」，点开有两种：从打开的窗口里选 / 选择 exe 文件
+    if v.add_open {
+        let bw = (w - 10.0) / 2.0;
+        let opts: [(R, &Icon, &str, HitTarget); 2] = [
+            (R::new(x, y, bw, 48.0), &icons::WINDOW, "从打开的窗口里选", HitTarget::AddFromWindows),
+            (R::new(x + bw + 10.0, y, bw, 48.0), &icons::FILE, "选择 exe 文件", HitTarget::AddExe),
+        ];
+        for (r, icon, label, target) in opts {
+            let hover = v.hover.as_ref() == Some(&target);
+            gfx::fill_rrect(rt, r, 10.0, gfx::rgb(if hover { theme::BRAND_TINT } else { theme::BRAND_TINT2 }));
+            gfx::stroke_rrect(rt, r.inflate(-0.75), 9.25, 1.5, gfx::rgba(theme::BRAND, 0.55));
+            if let Ok(t) = g.text(label, 13.0, theme::W_SEMIBOLD, 0.0) {
+                let total = 16.0 + 8.0 + t.w;
+                let lx = r.x + (r.w - total) / 2.0;
+                g.stroke_icon(rt, icon, (lx, r.y + (r.h - 16.0) / 2.0), 16.0, theme::BRAND_INK, 2.0);
+                gfx::draw_text(rt, &t, lx + 24.0, r.y + (r.h - t.h) / 2.0, theme::BRAND_INK);
+            }
+            hits.push((r, target));
+        }
+    } else {
+        let add_r = R::new(x, y, w, 48.0);
+        if v.hover == Some(HitTarget::AddApp) {
+            gfx::fill_rrect(rt, add_r, 10.0, gfx::rgb(theme::BRAND_TINT2));
+        }
+        g.stroke_rrect_dashed(rt, add_r.inflate(-0.75), 9.5, 1.5, gfx::rgb(theme::DASHED_BORDER));
+        if let Ok(t) = g.text("添加程序", 13.0, theme::W_SEMIBOLD, 0.0) {
+            let total = 14.0 + 6.0 + t.w;
+            let lx = add_r.x + (add_r.w - total) / 2.0;
+            g.stroke_icon(rt, &icons::PLUS, (lx, add_r.y + (add_r.h - 14.0) / 2.0), 14.0, theme::BRAND_INK, 2.4);
+            gfx::draw_text(rt, &t, lx + 20.0, add_r.y + (add_r.h - t.h) / 2.0, theme::BRAND_INK);
+        }
+        hits.push((add_r, HitTarget::AddApp));
     }
-    g.stroke_rrect_dashed(rt, add_r.inflate(-0.75), 9.5, 1.5, gfx::rgb(theme::DASHED_BORDER));
-    if let Ok(t) = g.text("添加程序", 13.0, theme::W_SEMIBOLD, 0.0) {
-        let total = 14.0 + 6.0 + t.w;
-        let lx = add_r.x + (add_r.w - total) / 2.0;
-        g.stroke_icon(rt, &icons::PLUS, (lx, add_r.y + (add_r.h - 14.0) / 2.0), 14.0, theme::BRAND_INK, 2.4);
-        gfx::draw_text(rt, &t, lx + 20.0, add_r.y + (add_r.h - t.h) / 2.0, theme::BRAND_INK);
-    }
-    hits.push((add_r, HitTarget::AddApp));
     y += 48.0;
 
     if let Some(err) = v.blacklist_err {
@@ -514,14 +589,49 @@ fn paint_blacklist(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut Pa
             y += t.h;
         }
     }
+    y += 12.0;
+    y = draw_note(
+        rt,
+        g,
+        x,
+        y,
+        w,
+        "勾上「整套」：连同它启动的程序、同一安装文件夹里的程序一起藏（游戏中心、启动器、游戏本体）。只藏不退出。",
+    );
+    if !v.elevated.is_empty() {
+        y = draw_note(
+            rt,
+            g,
+            x,
+            y,
+            w,
+            "以管理员身份运行的程序，普通权限的屏风藏不了（Windows 的限制）。要藏它，请以管理员身份运行屏风。",
+        );
+    }
     y
 }
 
-fn paint_keywords(rt: &ID2D1RenderTarget, g: &Gfx, v: &View<'_>, p: &mut PageCtx<'_>) -> f32 {
+fn paint_keywords(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut PageCtx<'_>) -> f32 {
     let (x, mut y, w) = (p.x, p.y, p.w);
+    y = draw_page_title(rt, g, x, y, "网页关键词");
+
+    // 顶部开关：清场时藏起所有浏览器窗口
+    let r = R::new(x, y, w, 64.0);
+    let row = ToggleRow {
+        icon: None,
+        label: "清场时藏起所有浏览器窗口",
+        sub: Some("共享屏幕时仍只按关键词藏"),
+        on: v.config.hide_all_browsers,
+        id: "kw:all",
+        disabled: false,
+    };
+    toggle_row(rt, g, v, p.animating, r, row, &HitTarget::HideAllBrowsers);
+    p.hits.push((r, HitTarget::HideAllBrowsers));
+    y += 64.0 + 16.0;
+
     let hits = &mut *p.hits;
     let kw_edit_rect = &mut *p.kw_edit_rect;
-    y = draw_page_title(rt, g, x, y, "关键词");
+    y = draw_section(rt, g, x, y, "关键词（当前标签的标题里有就藏）");
 
     // 胶囊流式排版：先算所有胶囊和输入框的位置，再画白底卡片
     let pad = 14.0;
@@ -571,98 +681,129 @@ fn paint_keywords(rt: &ID2D1RenderTarget, g: &Gfx, v: &View<'_>, p: &mut PageCtx
     }
     y += box_h + 16.0;
 
-    // 实时预览（第 4 阶段接上）
-    if let Ok(sec) = g.text("实时预览", 12.0, theme::W_SEMIBOLD, 0.0) {
-        gfx::draw_text(rt, &sec, x + 2.0, y, theme::TEXT3);
-        y += sec.h + 8.0;
-    }
+    // 实时预览：最前面的浏览器窗口标题 + 「隐藏」/「保留」
+    y = draw_section(rt, g, x, y, "实时预览");
     let prev_r = R::new(x, y, w, 52.0);
     widgets::draw_list_row(rt, prev_r, None, false);
-    if let Ok(t) = g.text("浏览器关键词识别下个版本接上", 13.0, theme::W_REGULAR, 0.0) {
-        gfx::draw_text(rt, &t, prev_r.x + 16.0, prev_r.y + (prev_r.h - t.h) / 2.0, theme::TEXT3);
+    match v.kw_preview {
+        Some(pv) => {
+            let (tag, bg, fg) = if pv.hide {
+                ("隐藏", theme::BRAND_TINT, theme::BRAND_INK)
+            } else {
+                ("保留", theme::NEUTRAL_TINT, theme::TEXT3)
+            };
+            let mut tag_w = 0.0;
+            if let Ok(t) = g.text(tag, 12.0, theme::W_SEMIBOLD, 0.0) {
+                tag_w = t.w + 20.0;
+                let tr = R::new(prev_r.right() - 16.0 - tag_w, prev_r.y + (prev_r.h - 24.0) / 2.0, tag_w, 24.0);
+                gfx::fill_rrect(rt, tr, 12.0, gfx::rgb(bg));
+                gfx::draw_text(rt, &t, tr.x + 10.0, tr.y + (24.0 - t.h) / 2.0, fg);
+            }
+            if let Ok(t) = g.text_clipped(&pv.title, 13.0, theme::W_REGULAR, w - 32.0 - tag_w - 12.0) {
+                gfx::draw_text(rt, &t, prev_r.x + 16.0, prev_r.y + (prev_r.h - t.h) / 2.0, theme::TEXT1);
+            }
+        }
+        None => {
+            if let Ok(t) = g.text("现在没有打开的浏览器窗口", 13.0, theme::W_REGULAR, 0.0) {
+                gfx::draw_text(rt, &t, prev_r.x + 16.0, prev_r.y + (prev_r.h - t.h) / 2.0, theme::TEXT3);
+            }
+        }
     }
     y += 52.0 + 12.0;
 
-    // 后台标签局限提示（系统设计第 165 行）
-    if let Ok(note) = g.text_wrap(
-        "仅识别浏览器当前显示的标签页，后台标签的标题仍会出现在标签栏里，敏感标签请拖到单独的窗口。",
-        12.0,
-        theme::W_REGULAR,
-        w - 4.0,
+    // 后台标签局限提示
+    draw_note(
+        rt,
+        g,
+        x,
+        y,
+        w,
+        "只看浏览器当前显示的标签页。后台标签的标题仍会出现在标签栏里，敏感标签请拖到单独的窗口。",
+    )
+}
+
+fn paint_triggers(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut PageCtx<'_>) -> f32 {
+    let (x, mut y, w) = (p.x, p.y, p.w);
+    y = draw_page_title(rt, g, x, y, "触发方式");
+
+    // 分组一：按键
+    y = draw_section(rt, g, x, y, "按键");
+    let r = R::new(x, y, w, 64.0);
+    let target = HitTarget::RecordHotkey;
+    let hover = v.hover.as_ref() == Some(&target);
+    widgets::draw_list_row(rt, r, None, hover);
+    g.stroke_icon(rt, &icons::KEYBOARD, (r.x + 16.0, r.y + (r.h - 20.0) / 2.0), 20.0, theme::TEXT2, 1.8);
+    if let (Ok(t), Ok(s)) = (
+        g.text("老板键", 14.0, theme::W_REGULAR, 0.0),
+        g.text("清场 / 恢复，点一下录制新组合", 12.0, theme::W_REGULAR, 0.0),
     ) {
-        gfx::draw_text(rt, &note, x + 2.0, y, theme::TEXT3);
-        y += note.h;
+        let th = t.h + 2.0 + s.h;
+        let ty = r.y + (r.h - th) / 2.0;
+        gfx::draw_text(rt, &t, r.x + 52.0, ty, theme::TEXT1);
+        gfx::draw_text(rt, &s, r.x + 52.0, ty + t.h + 2.0, theme::TEXT3);
     }
-    y
-}
-
-fn paint_hotkeys(rt: &ID2D1RenderTarget, g: &Gfx, v: &View<'_>, p: &mut PageCtx<'_>) -> f32 {
-    let (x, mut y, w) = (p.x, p.y, p.w);
-    let hits = &mut *p.hits;
-    y = draw_page_title(rt, g, x, y, "热键");
-
-    let items = [
-        (HotkeySlot::Clear, "清场 / 恢复", &v.config.hotkeys.toggle_clear),
-        (HotkeySlot::Pause, "暂停 1 小时", &v.config.hotkeys.pause),
-    ];
-    for (slot, label, raw) in items {
-        let r = R::new(x, y, w, 64.0);
-        let target = HitTarget::RecordHotkey(slot);
-        let recording = v.recording == Some(slot);
-        let hover = v.hover.as_ref() == Some(&target);
-        widgets::draw_list_row(rt, r, None, hover);
-        if let Ok(t) = g.text(label, 14.0, theme::W_REGULAR, 0.0) {
-            gfx::draw_text(rt, &t, r.x + 16.0, r.y + (r.h - t.h) / 2.0, theme::TEXT1);
-        }
-        let formatted = Hotkey::parse(raw).map(|k| k.format()).unwrap_or_else(|| raw.clone());
-        let kw = widgets::measure_keycaps(g, &formatted, recording);
-        widgets::draw_keycaps(rt, g, &formatted, r.right() - 16.0 - kw, r.y + (r.h - KEYCAP_H) / 2.0, recording, hover);
-        hits.push((r, target));
-        y += 64.0 + 8.0;
-
-        if let Some((err_slot, msg)) = v.hotkey_err
-            && err_slot == slot
-            && let Ok(t) = g.text(msg, 12.0, theme::W_REGULAR, 0.0)
-        {
-            gfx::draw_text(rt, &t, x + 4.0, y - 2.0, theme::DANGER_FG);
-            y += t.h + 6.0;
-        }
-    }
-    if v.recording.is_some()
-        && let Ok(t) = g.text(
-            "请按下带修饰键的新组合（Ctrl / Alt / Shift / Win + 字母、数字或 F1–F24），按 Esc 取消。",
-            12.0,
-            theme::W_REGULAR,
-            0.0,
-        )
+    let raw = &v.config.hotkeys.toggle_clear;
+    let formatted = Hotkey::parse(raw).map(|k| k.format()).unwrap_or_else(|| raw.clone());
+    let kw = widgets::measure_keycaps(g, &formatted, v.recording);
+    widgets::draw_keycaps(rt, g, &formatted, r.right() - 16.0 - kw, r.y + (r.h - KEYCAP_H) / 2.0, v.recording, hover);
+    p.hits.push((r, target));
+    y += 64.0 + 8.0;
+    if let Some(msg) = v.hotkey_err
+        && let Ok(t) = g.text(msg, 12.0, theme::W_REGULAR, 0.0)
     {
-        gfx::draw_text(rt, &t, x + 4.0, y + 4.0, theme::BRAND_INK);
-        y += t.h + 8.0;
+        gfx::draw_text(rt, &t, x + 4.0, y - 2.0, theme::DANGER_FG);
+        y += t.h + 6.0;
     }
-    y
-}
+    if v.recording {
+        y = draw_note(
+            rt,
+            g,
+            x,
+            y,
+            w,
+            "请按下带修饰键的新组合（Ctrl / Alt / Shift / Win + 字母、数字或 F1–F24），按 Esc 取消。",
+        );
+    }
+    y += 10.0;
 
-fn paint_meetings(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut PageCtx<'_>) -> f32 {
-    let (x, mut y, w) = (p.x, p.y, p.w);
-    let hits = &mut *p.hits;
-    let animating = &mut *p.animating;
-    y = draw_page_title(rt, g, x, y, "会议软件");
+    // 分组二：自动清场
+    y = draw_section(rt, g, x, y, "自动清场");
+    let r = R::new(x, y, w, 64.0);
+    let share = v.config.triggers.share_auto;
+    let row = ToggleRow {
+        icon: Some(&icons::SCREEN_SHARE),
+        label: "共享屏幕时自动清场",
+        sub: Some("会议软件开始共享就藏，共享结束自动恢复"),
+        on: share,
+        id: "trig:share",
+        disabled: false,
+    };
+    toggle_row(rt, g, v, p.animating, r, row, &HitTarget::ShareAuto);
+    p.hits.push((r, HitTarget::ShareAuto));
+    y += 64.0 + 8.0;
 
     for app in &v.base_rules.meeting_apps {
-        let r = R::new(x, y, w, LIST_ROW_H);
+        let r = R::new(x + 24.0, y, w - 24.0, LIST_ROW_H);
         let on = v.config.meeting_enabled(&app.id);
         let target = HitTarget::ToggleMeeting(app.id.clone());
-        widgets::draw_list_row(rt, r, None, v.hover.as_ref() == Some(&target));
+        let hover = share && v.hover.as_ref() == Some(&target);
+        widgets::draw_list_row(rt, r, None, hover);
         draw_app_icon(
             rt,
             g,
-            R::new(r.x + 16.0, r.y + (r.h - 32.0) / 2.0, 32.0, 32.0),
+            R::new(r.x + 16.0, r.y + (r.h - 28.0) / 2.0, 28.0, 28.0),
             v.app_icons.get(&format!("meet:{}", app.id)),
             &icons::VIDEO,
         );
-        let mut label_right = r.x + 62.0;
+        let mut label_right = r.x + 56.0;
         if let Ok(t) = g.text(&app.name, 14.0, theme::W_REGULAR, 0.0) {
-            gfx::draw_text(rt, &t, r.x + 62.0, r.y + (r.h - t.h) / 2.0, theme::TEXT1);
+            gfx::draw_text(
+                rt,
+                &t,
+                r.x + 56.0,
+                r.y + (r.h - t.h) / 2.0,
+                if share { theme::TEXT1 } else { theme::DISABLED },
+            );
             label_right += t.w;
         }
         // 规则里还没有检测信号字段的显示灰色小字「待适配」
@@ -676,9 +817,13 @@ fn paint_meetings(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>, p: &mut Pag
         }
         let tr = R::new(r.right() - 16.0 - TOGGLE_W, r.y + (r.h - TOGGLE_H) / 2.0, TOGGLE_W, TOGGLE_H);
         let (prog, started) = v.toggles.sync(&format!("meet:{}", app.id), on, v.now);
-        *animating |= started;
+        *p.animating |= started;
         widgets::draw_toggle(rt, tr, prog);
-        hits.push((r, target));
+        if !share {
+            gfx::fill_rrect(rt, tr.inflate(1.0), TOGGLE_H / 2.0 + 1.0, gfx::rgba(theme::CARD, 0.6));
+        } else {
+            p.hits.push((r, target));
+        }
         y += LIST_ROW_H + 8.0;
     }
     y
@@ -704,8 +849,7 @@ fn paint_about(rt: &ID2D1RenderTarget, g: &Gfx, v: &View<'_>, p: &mut PageCtx<'_
         gfx::draw_text(rt, &t, cx - t.w / 2.0, y, theme::TEXT3);
         y += t.h + 8.0;
     }
-    if let Ok(t) = g.text("开会共享屏幕时，替你藏好聊天、弹窗和声音。", 14.0, theme::W_REGULAR, 0.0)
-    {
+    if let Ok(t) = g.text("按一下，屏幕上不该给别人看的全收起来。", 14.0, theme::W_REGULAR, 0.0) {
         gfx::draw_text(rt, &t, cx - t.w / 2.0, y, theme::TEXT1);
         y += t.h + 20.0;
     }

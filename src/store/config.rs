@@ -1,4 +1,6 @@
-//! 用户配置 config.json：只存用户的选择（开关、会议软件、黑名单、关键词、热键）。
+//! 用户配置 config.json：只存用户的选择（开关、触发方式、隐藏名单、关键词、热键）。
+//! 游戏模式不存：重启后回到正常状态（系统设计「触发方式 · 游戏模式」）。
+//! 旧版本的战报、整屏提醒、提示与战报、暂停热键字段读到就忽略，下次保存时去掉。
 //! 识别规则（exe、类名）在 rules 里，两者分开，规则升级不会冲掉用户的选择（系统设计「数据与存储」）。
 //!
 //! 读失败就把坏文件改名成 config.bad.json，再用默认值；写入先写临时文件再改名，不会写出半个文件。
@@ -19,15 +21,21 @@ pub struct Config {
     /// 开机启动（写 HKCU\...\Run）
     pub autostart: bool,
     pub features: Features,
-    /// 屏幕提示和战报出在哪块屏、停多久
-    pub popups: Popups,
+    /// 触发方式（共享屏幕时自动清场的总开关等）
+    pub triggers: Triggers,
     /// 会议软件开关，按规则里的 id；没写的算开
     pub meeting_apps: BTreeMap<String, bool>,
-    /// 内置黑名单程序的开关，按规则里的 id；没写的用规则里的默认值
+    /// 内置名单程序的开关，按规则里的 id；没写的用规则里的默认值
     pub blacklist: BTreeMap<String, bool>,
+    /// 内置名单程序的「整套一起藏」，按规则里的 id；没写的用规则里的默认值
+    pub family: BTreeMap<String, bool>,
     /// 用户自己加的程序
     pub custom_apps: Vec<CustomApp>,
     pub keywords: Vec<String>,
+    /// 老板键、双击中键、角落、离开清场时藏起所有浏览器窗口（共享触发的清场仍只按关键词）
+    pub hide_all_browsers: bool,
+    /// 清场后切到哪个程序（exe 名），None = 不切
+    pub switch_to: Option<SwitchTo>,
     pub hotkeys: Hotkeys,
     /// 严格模式：共享中任何情况都不放行（暂不进界面）
     pub strict_mode: bool,
@@ -44,24 +52,38 @@ pub struct Features {
     pub hide_desktop_icons: bool,
     /// 托盘「通知」：静默拦截消息弹窗、托盘预览、系统通知横幅
     pub mute_notifications: bool,
-    /// 托盘「声音」：静音黑名单程序
+    /// 托盘「声音」：静音名单程序
     pub mute_apps: bool,
-    /// 共享结束后自动弹战报
-    pub post_meeting_report: bool,
-    /// 整屏共享提醒（识别做完技术验证前不生效）
-    pub whole_screen_tip: bool,
 }
 
 impl Default for Features {
     fn default() -> Self {
-        Features {
-            hide_desktop_icons: true,
-            mute_notifications: true,
-            mute_apps: true,
-            post_meeting_report: true,
-            whole_screen_tip: true,
-        }
+        Features { hide_desktop_icons: true, mute_notifications: true, mute_apps: true }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Triggers {
+    /// 共享屏幕时自动清场（总开关，下面还有各会议软件的开关）
+    pub share_auto: bool,
+}
+
+impl Default for Triggers {
+    fn default() -> Self {
+        Triggers { share_auto: true }
+    }
+}
+
+/// 「清场后切到」的程序。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchTo {
+    pub name: String,
+    pub exe: String,
+    /// exe 完整路径（显示图标用），不知道就空着
+    #[serde(default)]
+    pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +93,12 @@ pub struct CustomApp {
     pub exe: String,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// exe 完整路径（添加时记下；整套一起藏认安装文件夹、显示图标用），不知道就空着
+    #[serde(default)]
+    pub path: String,
+    /// 整套一起藏：同一安装文件夹里的程序、它启动的程序也一起藏（自己加的默认勾上）
+    #[serde(default = "yes")]
+    pub family: bool,
 }
 
 fn yes() -> bool {
@@ -80,41 +108,14 @@ fn yes() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Hotkeys {
+    /// 老板键：清场 / 恢复
     pub toggle_clear: String,
-    pub pause: String,
 }
 
 impl Default for Hotkeys {
     fn default() -> Self {
-        Hotkeys { toggle_clear: "Ctrl+Alt+H".into(), pause: "Ctrl+Alt+P".into() }
+        Hotkeys { toggle_clear: "Ctrl+Alt+H".into() }
     }
-}
-
-/// 屏幕提示（S4）和会后战报（S5）出在哪块屏、停多久。设置窗「概览」页「提示与战报」一组。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Popups {
-    pub monitor: PopupMonitor,
-    /// 屏幕提示停留秒数（界面给 2 / 3 / 5）
-    pub toast_seconds: u32,
-    /// 战报多少秒没操作自动关闭，0 = 不自动关闭（界面给 5 / 8 / 15 / 不自动关闭）
-    pub report_seconds: u32,
-}
-
-impl Default for Popups {
-    fn default() -> Self {
-        Popups { monitor: PopupMonitor::Cursor, toast_seconds: 3, report_seconds: 8 }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum PopupMonitor {
-    /// 鼠标所在的那块屏
-    #[default]
-    Cursor,
-    /// 主显示器
-    Primary,
 }
 
 pub const DEFAULT_KEYWORDS: [&str; 9] = ["招聘", "直聘", "猎聘", "简历", "面试", "淘宝", "京东", "拼多多", "工资"];
@@ -125,11 +126,14 @@ impl Default for Config {
             version: CONFIG_VERSION,
             autostart: true,
             features: Features::default(),
-            popups: Popups::default(),
+            triggers: Triggers::default(),
             meeting_apps: BTreeMap::new(),
             blacklist: BTreeMap::new(),
+            family: BTreeMap::new(),
             custom_apps: Vec::new(),
             keywords: DEFAULT_KEYWORDS.iter().map(|s| s.to_string()).collect(),
+            hide_all_browsers: false,
+            switch_to: None,
             hotkeys: Hotkeys::default(),
             strict_mode: false,
             anti_flash: false,
@@ -186,18 +190,35 @@ impl Config {
         self.meeting_apps.get(id).copied().unwrap_or(true)
     }
 
-    /// 被关掉的会议软件 id（状态机据此判断「未清场」）。
+    /// 不自动清场的会议软件 id（状态机据此判断「未清场」）。总开关关着就是全部。
     pub fn disabled_meetings(&self, rules: &Rules) -> std::collections::BTreeSet<String> {
-        rules.meeting_apps.iter().filter(|a| !self.meeting_enabled(&a.id)).map(|a| a.id.clone()).collect()
+        rules
+            .meeting_apps
+            .iter()
+            .filter(|a| !self.triggers.share_auto || !self.meeting_enabled(&a.id))
+            .map(|a| a.id.clone())
+            .collect()
     }
 
-    /// 把用户的选择套到规则上：内置程序的开关、自己加的程序。会议软件不能进黑名单。
+    /// 内置程序现在勾没勾「整套一起藏」；规则里没这个选项的返回 None。
+    pub fn builtin_family(&self, app: &ProtectedApp) -> Option<bool> {
+        app.family.map(|def| self.family.get(&app.id).copied().unwrap_or(def))
+    }
+
+    /// 把用户的选择套到规则上：内置程序的开关和整套一起藏、自己加的程序、网页关键词。
+    /// 会议软件不能进名单。
     pub fn apply(&self, rules: &mut Rules) {
         for app in &mut rules.protected_apps {
             if let Some(&on) = self.blacklist.get(&app.id) {
                 app.enabled = on;
             }
+            if let Some(&on) = self.family.get(&app.id)
+                && app.family.is_some()
+            {
+                app.family = Some(on);
+            }
         }
+        rules.keywords = self.keywords.clone();
         for c in &self.custom_apps {
             if rules.meeting_app_of(&c.exe).is_some() || rules.protected_app_of(&c.exe).is_some() {
                 continue;
@@ -208,6 +229,11 @@ impl Config {
                 exe: vec![c.exe.clone()],
                 child_exe: Vec::new(),
                 enabled: c.enabled,
+                family: Some(c.family),
+                install_dir: std::path::Path::new(&c.path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty()),
             });
         }
     }
@@ -298,11 +324,16 @@ mod tests {
         assert!(c.features.mute_notifications);
         assert_eq!(c.hotkeys.toggle_clear, "Ctrl+Alt+H");
         assert_eq!(c.keywords.len(), 9);
-        assert_eq!(c.popups, Popups::default());
-        let c: Config = serde_json::from_str(r#"{"popups":{"monitor":"primary","reportSeconds":0}}"#).unwrap();
-        assert_eq!(c.popups.monitor, PopupMonitor::Primary);
-        assert_eq!(c.popups.report_seconds, 0);
-        assert_eq!(c.popups.toast_seconds, 3);
+        assert!(c.triggers.share_auto);
+        // 旧版本的战报、提示、暂停热键字段：读到就忽略，保存时去掉
+        let old = r#"{"popups":{"monitor":"primary"},"features":{"postMeetingReport":false,"wholeScreenTip":true},"hotkeys":{"toggleClear":"Ctrl+Alt+J","pause":"Ctrl+Alt+P"}}"#;
+        let c: Config = serde_json::from_str(old).unwrap();
+        assert_eq!(c.hotkeys.toggle_clear, "Ctrl+Alt+J");
+        let saved = serde_json::to_string(&c).unwrap();
+        assert!(!saved.contains("popups") && !saved.contains("pause") && !saved.contains("postMeetingReport"));
+        // 旧版本自己加的程序没有 path / family：默认整套一起藏
+        let c: Config = serde_json::from_str(r#"{"customApps":[{"name":"记事本","exe":"notepad.exe"}]}"#).unwrap();
+        assert!(c.custom_apps[0].family && c.custom_apps[0].enabled && c.custom_apps[0].path.is_empty());
     }
 
     #[test]
@@ -328,15 +359,39 @@ mod tests {
         let mut c = Config::default();
         c.blacklist.insert("qq".into(), false);
         c.meeting_apps.insert("feishu".into(), false);
-        c.custom_apps.push(CustomApp { name: "钉钉".into(), exe: "DingTalk.exe".into(), enabled: true });
-        c.custom_apps.push(CustomApp { name: "记事本".into(), exe: "notepad.exe".into(), enabled: true });
+        c.custom_apps.push(CustomApp {
+            name: "钉钉".into(),
+            exe: "DingTalk.exe".into(),
+            enabled: true,
+            path: String::new(),
+            family: true,
+        });
+        c.custom_apps.push(CustomApp {
+            name: "记事本".into(),
+            exe: "notepad.exe".into(),
+            enabled: true,
+            path: r"D:\Tools\Notepad\notepad.exe".into(),
+            family: false,
+        });
+        c.family.insert("steam".into(), false);
+        c.family.insert("wechat".into(), true);
+        c.keywords = vec!["工资".into()];
         c.apply(&mut rules);
+        let np = rules.protected_app_of("notepad.exe").unwrap();
+        assert_eq!(np.family, Some(false));
+        assert_eq!(np.install_dir.as_deref(), Some(r"D:\Tools\Notepad"));
+        let steam = rules.protected_apps.iter().find(|a| a.id == "steam").unwrap();
+        assert_eq!(steam.family, Some(false));
+        assert!(rules.protected_apps.iter().find(|a| a.id == "wechat").unwrap().family.is_none(), "微信没有整套选项");
+        assert_eq!(rules.keywords, vec!["工资".to_string()]);
         assert!(rules.protected_app_of("QQ.exe").is_none());
         assert!(rules.protected_app_of("Weixin.exe").is_some());
         assert!(rules.protected_app_of("NOTEPAD.EXE").is_some());
         assert!(rules.protected_app_of("DingTalk.exe").is_none(), "会议软件不能进黑名单");
         assert!(c.disabled_meetings(&rules).contains("feishu"));
         assert!(!c.disabled_meetings(&rules).contains("zoom"));
+        c.triggers.share_auto = false;
+        assert_eq!(c.disabled_meetings(&rules).len(), rules.meeting_apps.len(), "总开关关掉就全部不自动清场");
     }
 
     #[test]

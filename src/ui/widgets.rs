@@ -1,102 +1,28 @@
 //! 自绘控件：照原型包 04 / design-tokens.json 和 Main.dc.html 绘制。
 //!
 //! 包含：
-//! - 胶囊按钮（Button，带 .lift 悬停过渡，S5 / S6 用）
 //! - 开关（Toggle / ToggleTrack，42×22，200ms 过渡，S3 / S6 用）
 //! - 快捷开关块（QuickTile，64px 高，150ms 过渡，S2 用）
 //! - 列表行（draw_list_row，58px 白卡片行，S3 / S6 用）
 //! - 侧栏导航项（draw_nav_item，40px，选中态左竖条 + 薄荷浅底，S3 用）
-//! - 统计格（draw_stat_card，S3 概览用）
 //! - 胶囊标签（draw_pill，带删除叉号，S3 关键词用）
-//! - 分段按钮（draw_segmented / hit_segmented，S3 概览「提示与战报」用）
-//! - 键帽（draw_keycaps / measure_keycaps，S3 热键 / S6 第 3 步用）
+//! - 勾选框（draw_checkbox，S2「游戏模式」、S3「整套」用）
+//! - 键帽（draw_keycaps / measure_keycaps，S3 触发方式 / S6 用）
 //! - 步骤点（draw_step_dots，S6 首次引导用）
 //! - 滚动区（ScrollView，滚轮 + 右侧细滚动条，S3 / S6 用）
 
 use std::collections::HashMap;
 
-use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1RenderTarget};
-use windows::core::{Interface, Result};
+use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 
 use super::anim::{EASE, Tween, lerp};
-use super::gfx::{self, Gfx, R, Shadow, Text, theme};
+use super::gfx::{self, Gfx, R, theme};
 use super::icons::{self, Icon};
 
-/// 原型 .lift 悬停：上移 1px + 0 6px 16px rgba(31,41,51,.08)，过渡 .15s
-const LIFT_MS: u64 = 150;
 /// 开关过渡时长（原型：transition .2s）
 const TOGGLE_MS: u64 = 200;
 /// 快捷开关块过渡时长
 const TILE_MS: u64 = 150;
-
-/// 胶囊按钮：高 42，左右内边距 22，全圆角；主按钮薄荷底深绿字，次按钮白底灰边。
-pub struct Button {
-    pub rect: R,
-    label: Text,
-    icon: Option<&'static Icon>,
-    primary: bool,
-    /// 悬停程度 0..1 的过渡
-    from: f32,
-    to: f32,
-    tween: Option<Tween>,
-}
-
-impl Button {
-    pub const H: f32 = 42.0;
-
-    pub fn new(g: &Gfx, label: &str, icon: Option<&'static Icon>, primary: bool) -> Result<Button> {
-        let label = g.text(label, 14.0, if primary { theme::W_BOLD } else { theme::W_REGULAR }, 0.0)?;
-        let w = 22.0 + icon.map_or(0.0, |_| 16.0 + 6.0) + label.w + 22.0;
-        Ok(Button { rect: R::new(0.0, 0.0, w, Self::H), label, icon, primary, from: 0.0, to: 0.0, tween: None })
-    }
-
-    pub fn lift(&self, now: u64) -> f32 {
-        match self.tween {
-            Some(t) => lerp(self.from, self.to, t.value(now)),
-            None => self.to,
-        }
-    }
-
-    /// 悬停状态变了：从当前位置开始过渡
-    pub fn set_hover(&mut self, on: bool, now: u64) {
-        let target = if on { 1.0 } else { 0.0 };
-        if target != self.to {
-            self.from = self.lift(now);
-            self.to = target;
-            self.tween = Some(Tween::new(now, LIFT_MS, EASE));
-        }
-    }
-
-    /// 过渡还在走
-    pub fn animating(&mut self, now: u64) -> bool {
-        if self.tween.is_some_and(|t| t.done(now)) {
-            self.tween = None;
-        }
-        self.tween.is_some()
-    }
-
-    pub fn draw(&self, rt: &ID2D1RenderTarget, g: &Gfx, now: u64) {
-        let v = self.lift(now);
-        let r = self.rect.offset(0.0, -v);
-        let radius = r.h / 2.0;
-        if v > 0.01
-            && let Ok(dc) = rt.cast::<ID2D1DeviceContext>()
-        {
-            gfx::shadow(&dc, r, radius, Shadow { ring: 0.0, dy: 6.0, blur: 16.0, alpha: 0.08 * v });
-        }
-        let (bg, fg) = if self.primary { (theme::BRAND, theme::BRAND_ON) } else { (theme::CARD, theme::TEXT1) };
-        gfx::fill_rrect(rt, r, radius, gfx::rgb(bg));
-        if !self.primary {
-            gfx::stroke_rrect(rt, r.inflate(-0.5), radius - 0.5, 1.0, gfx::rgb(theme::BORDER));
-        }
-        let mut x = r.x + 22.0;
-        if let Some(icon) = self.icon {
-            g.stroke_icon(rt, icon, (x, r.y + (r.h - 16.0) / 2.0), 16.0, fg, 2.2);
-            x += 16.0 + 6.0;
-        }
-        gfx::draw_text(rt, &self.label, x, r.y + (r.h - self.label.h) / 2.0, fg);
-    }
-}
 
 /// 单个布尔开关的过渡状态（0.0 = 关，1.0 = 开）。
 #[derive(Debug, Clone, Copy)]
@@ -181,6 +107,20 @@ pub fn draw_toggle(rt: &ID2D1RenderTarget, r: R, t: f32) {
     gfx::fill_circle(rt, cx, cy, 7.0, knob);
 }
 
+/// 小勾选框（圆角 4）：勾上 = 薄荷实底 + 白勾，没勾 = 白底灰边。S2「游戏模式」、S3「整套」用。
+pub fn draw_checkbox(rt: &ID2D1RenderTarget, g: &Gfx, r: R, on: bool, disabled: bool) {
+    if on {
+        let c = if disabled { theme::DISABLED } else { theme::BRAND };
+        gfx::fill_rrect(rt, r, 4.0, gfx::rgb(c));
+        let s = r.w - 4.0;
+        g.stroke_icon(rt, &icons::TICK, (r.x + 2.0, r.y + 2.0), s, theme::CARD, 2.6);
+    } else {
+        gfx::fill_rrect(rt, r, 4.0, gfx::rgb(theme::CARD));
+        let bd = if disabled { theme::TILE_OFF_BORDER } else { theme::TOGGLE_OFF_BORDER };
+        gfx::stroke_rrect(rt, r.inflate(-0.75), 3.25, 1.5, gfx::rgb(bd));
+    }
+}
+
 /// S2 快捷开关块（高 64，圆角 10）：开 = 薄荷绿实底 + 深绿字，关 = 白底灰边。
 pub struct QuickTile {
     pub rect: R,
@@ -250,18 +190,6 @@ pub fn draw_nav_item(rt: &ID2D1RenderTarget, g: &Gfx, r: R, icon: &Icon, label: 
     }
 }
 
-/// 统计格（白底圆角 12，30px 粗体数字 + 12px 灰标签）。
-pub fn draw_stat_card(rt: &ID2D1RenderTarget, g: &Gfx, r: R, value: &str, label: &str) {
-    gfx::fill_rrect(rt, r, 12.0, gfx::rgb(theme::CARD));
-    gfx::stroke_rrect(rt, r.inflate(-0.5), 11.5, 1.0, gfx::rgb(theme::LINE));
-    if let Ok(v) = g.number(value, 30.0, theme::W_BOLD, 0.0) {
-        gfx::draw_text(rt, &v, r.x + 16.0, r.y + 14.0, theme::TEXT1);
-        if let Ok(l) = g.text(label, 12.0, theme::W_REGULAR, 0.0) {
-            gfx::draw_text(rt, &l, r.x + 16.0, r.y + 14.0 + v.h + 2.0, theme::TEXT3);
-        }
-    }
-}
-
 /// 关键词胶囊标签（高 30，全圆角，文字 + 右侧 26×26 删除叉号）。返回 (整块宽度, 删除按钮矩形)。
 pub const PILL_H: f32 = 30.0;
 
@@ -289,53 +217,7 @@ pub fn draw_pill(rt: &ID2D1RenderTarget, g: &Gfx, r: R, text: &str, close_hover:
     close_r
 }
 
-/// 分段按钮（胶囊式单选，S3 概览「提示与战报」用）。返回每一段的矩形。
-pub const SEG_H: f32 = 32.0;
-
-pub fn layout_segmented(g: &Gfx, options: &[&str], right_x: f32, center_y: f32) -> Vec<R> {
-    let mut widths: Vec<f32> = Vec::with_capacity(options.len());
-    for opt in options {
-        let tw = g.text(opt, 12.0, theme::W_SEMIBOLD, 0.0).map_or(40.0, |t| t.w);
-        widths.push((tw + 20.0).max(40.0));
-    }
-    let total_w: f32 = widths.iter().sum::<f32>() + 6.0;
-    let mut x = right_x - total_w + 3.0;
-    let y = center_y - (SEG_H - 6.0) / 2.0;
-    let mut rects = Vec::with_capacity(options.len());
-    for w in widths {
-        rects.push(R::new(x, y, w, SEG_H - 6.0));
-        x += w;
-    }
-    rects
-}
-
-pub fn draw_segmented(
-    rt: &ID2D1RenderTarget,
-    g: &Gfx,
-    options: &[&str],
-    rects: &[R],
-    selected: usize,
-    hover: Option<usize>,
-) {
-    let (Some(first), Some(last)) = (rects.first(), rects.last()) else { return };
-    let track = R::new(first.x - 3.0, first.y - 3.0, last.right() - first.x + 6.0, SEG_H);
-    gfx::fill_rrect(rt, track, 8.0, gfx::rgb(theme::PAGE));
-    for (i, (opt, &r)) in options.iter().zip(rects).enumerate() {
-        let is_sel = i == selected;
-        if is_sel {
-            gfx::fill_rrect(rt, r, 6.0, gfx::rgb(theme::CARD));
-            gfx::stroke_rrect(rt, r.inflate(-0.5), 5.5, 1.0, gfx::rgb(theme::LINE));
-        } else if hover == Some(i) {
-            gfx::fill_rrect(rt, r, 6.0, gfx::rgba(theme::TEXT1, 0.05));
-        }
-        let (fg, fw) = if is_sel { (theme::BRAND_INK, theme::W_SEMIBOLD) } else { (theme::TEXT2, theme::W_REGULAR) };
-        if let Ok(t) = g.text(opt, 12.0, fw, 0.0) {
-            gfx::draw_text(rt, &t, r.x + (r.w - t.w) / 2.0, r.y + (r.h - t.h) / 2.0, fg);
-        }
-    }
-}
-
-/// 键帽（S3 热键页、S6 第 3 步用）：把 "Ctrl+Alt+H" 按 "+" 拆成多枚立体键帽，右对齐或居中。
+/// 键帽（S3 触发方式、S6 用）：把 "Ctrl+Alt+H" 按 "+" 拆成多枚立体键帽，右对齐或居中。
 /// `recording == true` 时画薄荷浅底录制提示。返回整组键帽占用的矩形。
 pub const KEYCAP_H: f32 = 28.0;
 

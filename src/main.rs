@@ -79,11 +79,17 @@ fn run() -> anyhow::Result<()> {
     let config_path = paths::config_file();
     let (config, cwhy) = Config::load(&config_path);
     config.apply(&mut rules);
-    tracing::info!(
-        "{why}：{} 个会议软件，{} 个受保护程序；{cwhy}",
-        rules.meeting_apps.len(),
-        rules.protected_apps.len()
-    );
+    tracing::info!("{why}：{} 个会议软件，{} 个名单程序；{cwhy}", rules.meeting_apps.len(), rules.protected_apps.len());
+    let elevated: Vec<String> = {
+        let ids = win::process::elevated_apps(&rules);
+        rules.protected_apps.iter().filter(|a| a.enabled && ids.contains(&a.id)).map(|a| a.name.clone()).collect()
+    };
+    if !elevated.is_empty() {
+        tracing::warn!(
+            "{} 以管理员身份运行，普通权限的屏风藏不了（Windows 限制），以管理员身份运行屏风才行",
+            elevated.join("、")
+        );
+    }
     if !config_path.exists()
         && let Err(e) = config.save(&config_path)
     {
@@ -119,11 +125,7 @@ fn run() -> anyhow::Result<()> {
     })?;
     let (hook, hook_tid) = detector::hook::spawn(shared.clone(), ev_tx.clone())?;
     let (intent, intent_tid) = detector::intent::spawn(shared)?;
-    tracing::info!(
-        "屏风已就绪：托盘图标右键或左键打开菜单；{} 清场/恢复，{} 暂停",
-        config.hotkeys.toggle_clear,
-        config.hotkeys.pause
-    );
+    tracing::info!("屏风已就绪：托盘图标左键打开弹窗、右键打开菜单；老板键 {} 清场/恢复", config.hotkeys.toggle_clear);
 
     ui::run(ui_hwnd, ev_tx.clone(), ui_rx, done_rx, config, base_rules, console);
 

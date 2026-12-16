@@ -2,7 +2,10 @@
 //!
 //! 规则（2026-12-15 定，见 docs 原型包 02 恢复规则）：
 //! - 保护中，受保护程序新显示的窗口立即隐藏。
-//! - 你刚点了任务栏/托盘（1 秒内），随后出现的普通窗口放行；托盘预览、弹窗（置顶/工具窗）一律藏。
+//! - 只在共享中：你刚点了任务栏/托盘（1 秒内），随后出现的普通窗口放行；托盘预览、弹窗（置顶/工具窗）一律藏。
+//!   已清场（老板键清场）时不放行：按了就是藏（2026-12-16 定）。
+//! - 浏览器窗口：当前标签标题命中关键词（或本轮「藏全部浏览器」）按主窗口处理；切标签导致标题变化（NAMECHANGE）
+//!   命中时当场补藏。
 //! - 放行的窗口一最小化，立即重新隐藏；被关掉（隐藏或销毁）就不再恢复它。
 //! - 会议软件自己的消息通知按 popups 规则藏。
 //! - Windows 系统通知横幅（QQ 等）按 systemToasts 规则藏：一显示或一去掉云隐就藏，不放行、不恢复。
@@ -16,11 +19,11 @@ use std::sync::atomic::Ordering;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART,
+    EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
 };
 
-use super::window::{capture, hide, is_system_toast, is_tool_window, matches_popup};
+use super::window::{browser_hit, capture, hide, is_system_toast, is_tool_window, matches_popup};
 use crate::core::{Event, Shared};
 use crate::store::journal::WindowKind;
 use crate::store::rules::Rules;
@@ -76,6 +79,22 @@ impl FastGuard {
         if info.is_target() {
             return self.on_target(shared, rules, event, hwnd, info, event_time);
         }
+        if info.meeting.is_none() && rules.is_browser(&info.exe) {
+            if self.released.contains(&raw) {
+                // 放行的浏览器窗口：最小化时重新隐藏，其它不管
+                return self.on_target(shared, rules, event, hwnd, info, event_time);
+            }
+            if !win::visible(hwnd) || !browser_hit(rules, hwnd, &info.exe, shared.all_browsers()) {
+                return None;
+            }
+            if event == EVENT_OBJECT_NAMECHANGE {
+                // 切到了命中关键词的标签：当场补藏（不是新露头的窗口，不放行）
+                let rec = capture(hwnd, win::window_pid(hwnd), &info.exe, WindowKind::Window);
+                hide(hwnd);
+                return Some(Event::FastHidden { rec, latency_ms: win::tick32().wrapping_sub(event_time) });
+            }
+            return self.on_target(shared, rules, event, hwnd, info, event_time);
+        }
         if let Some(app) = &info.meeting
             && event == EVENT_OBJECT_SHOW
             && popups
@@ -118,7 +137,7 @@ impl FastGuard {
         let click = shared.last_shell_click.load(Ordering::Acquire);
         let since = event_time.wrapping_sub(click);
         let strict = shared.strict.load(Ordering::Acquire);
-        if !tool && !strict && click != 0 && since <= rules.timing.intent_ms {
+        if !tool && !strict && shared.allow_release() && click != 0 && since <= rules.timing.intent_ms {
             self.released.insert(raw);
             return Some(Event::Released { hwnd: raw, exe: info.exe.clone(), since_click_ms: since });
         }

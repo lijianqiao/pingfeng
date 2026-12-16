@@ -22,6 +22,15 @@ pub struct Rules {
     pub never_mute: Vec<String>,
     #[serde(default)]
     pub shell_classes: Vec<String>,
+    /// 浏览器名单：当前标签标题命中关键词就藏整个窗口；「藏全部浏览器」时全藏（系统设计「守护 · 浏览器关键词」）
+    #[serde(default)]
+    pub browsers: Vec<String>,
+    /// 「整套一起藏」认「它启动的程序」时排除的命令行和系统程序（浏览器另外排除）
+    #[serde(default)]
+    pub family_exclude: Vec<String>,
+    /// 网页关键词（来自 config，不在规则文件里）
+    #[serde(skip)]
+    pub keywords: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,14 +42,13 @@ pub struct Timing {
     pub end_grace_ms: u64,
     /// 点任务栏/托盘后多久内出现的窗口算「你自己点开的」
     pub intent_ms: u32,
-    pub pause_minutes: u64,
     /// 保护期间补扫新音频会话的间隔
     pub audio_rescan_ms: u64,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Timing { warn_timeout_ms: 2000, end_grace_ms: 150, intent_ms: 1000, pause_minutes: 60, audio_rescan_ms: 500 }
+        Timing { warn_timeout_ms: 2000, end_grace_ms: 150, intent_ms: 1000, audio_rescan_ms: 500 }
     }
 }
 
@@ -149,6 +157,13 @@ pub struct ProtectedApp {
     pub child_exe: Vec<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// 「整套一起藏」：规则里写了才在设置里显示这个选项，值是默认勾不勾；套上 config 后表示当前勾没勾。
+    /// 微信、QQ、淘宝/千牛有专门的识别规则，不写（系统设计「守护 · 整套一起藏」）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<bool>,
+    /// 安装文件夹（用户加程序时记下的 exe 所在文件夹；整套一起藏用，不在规则文件里）
+    #[serde(skip)]
+    pub install_dir: Option<String>,
 }
 
 fn yes() -> bool {
@@ -164,6 +179,11 @@ impl ProtectedApp {
     pub fn owns(&self, exe: &str) -> bool {
         listed(&self.exe, exe) || listed(&self.child_exe, exe)
     }
+
+    /// 现在勾着「整套一起藏」
+    pub fn whole_family(&self) -> bool {
+        self.family == Some(true)
+    }
 }
 
 impl MeetingApp {
@@ -171,6 +191,15 @@ impl MeetingApp {
     pub fn owns(&self, exe: &str) -> bool {
         listed(&self.exe, exe) || listed(&self.child_exe, exe)
     }
+}
+
+/// 标题里包含任一关键词（不区分大小写，空白关键词不算）。
+pub fn title_matches(keywords: &[String], title: &str) -> bool {
+    if title.is_empty() {
+        return false;
+    }
+    let t = title.to_lowercase();
+    keywords.iter().any(|k| !k.trim().is_empty() && t.contains(&k.trim().to_lowercase()))
 }
 
 /// 类名匹配：规则以 `*` 结尾按前缀，以 `*` 开头按后缀，否则全等。都不区分大小写。
@@ -220,6 +249,20 @@ impl Rules {
         self.meeting_apps.iter().find(|a| a.exe.iter().any(|e| e.eq_ignore_ascii_case(exe)))
     }
 
+    pub fn is_browser(&self, exe: &str) -> bool {
+        listed(&self.browsers, exe)
+    }
+
+    /// 整套一起藏认「它启动的程序」时不算的：浏览器、命令行和系统程序。
+    pub fn family_excluded(&self, exe: &str) -> bool {
+        self.is_browser(exe) || listed(&self.family_exclude, exe)
+    }
+
+    /// 标题里包含任一关键词（不区分大小写）。
+    pub fn title_hit(&self, title: &str) -> bool {
+        title_matches(&self.keywords, title)
+    }
+
     /// 会议软件和 neverMute 里的进程永远不静音。
     pub fn is_never_mute(&self, exe: &str) -> bool {
         self.never_mute.iter().any(|e| e.eq_ignore_ascii_case(exe)) || self.meeting_app_of(exe).is_some()
@@ -251,6 +294,22 @@ mod tests {
         assert_eq!(r.toast_rules_for("shellexperiencehost.exe", "Windows.UI.Core.CoreWindow").count(), 1);
         assert_eq!(r.toast_rules_for("Weixin.exe", "Windows.UI.Core.CoreWindow").count(), 0);
         assert_eq!(r.toast_rules_for("ShellExperienceHost.exe", "IME").count(), 0);
+        assert!(r.is_browser("MSEDGE.exe"));
+        assert!(r.family_excluded("cmd.exe") && r.family_excluded("chrome.exe"));
+        assert_eq!(r.protected_app_of("steam.exe").map(|a| a.family), None, "Steam 默认不在名单里");
+        let steam = r.protected_apps.iter().find(|a| a.id == "steam").unwrap();
+        assert_eq!(steam.family, Some(true));
+        assert!(r.protected_apps.iter().find(|a| a.id == "wechat").unwrap().family.is_none());
+    }
+
+    #[test]
+    fn keyword_title_hit() {
+        let mut r = Rules::builtin();
+        r.keywords = vec!["工资".into(), "QQ邮箱".into(), " ".into()];
+        assert!(r.title_hit("十二月工资条 - Google Chrome"));
+        assert!(r.title_hit("qq邮箱 - 收件箱"));
+        assert!(!r.title_hit("飞书文档"));
+        assert!(!r.title_hit(""));
     }
 
     /// 用 toast_probe 实测的数据：2560×1600 屏幕，任务栏 72 高，工作区 (0,0,2560,1528)。

@@ -40,12 +40,6 @@ pub fn local_time() -> String {
     )
 }
 
-/// 本地日期（月, 日），战报用。
-pub fn local_date() -> (u16, u16) {
-    let t = unsafe { GetLocalTime() };
-    (t.wMonth, t.wDay)
-}
-
 /// 本地时间 YYYYMMDD-HHMMSS-mmm，归档文件名用（字典序 = 时间序）。
 pub fn file_stamp() -> String {
     let t = unsafe { GetLocalTime() };

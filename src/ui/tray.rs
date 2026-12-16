@@ -112,23 +112,23 @@ pub fn shield_icon(rgb: u32) -> Option<HICON> {
 pub struct Tray {
     hwnd: HWND,
     normal: Option<HICON>,
-    paused: Option<HICON>,
+    grey: Option<HICON>,
     added: bool,
 }
 
 impl Tray {
     pub fn new(hwnd: HWND) -> Tray {
-        Tray { hwnd, normal: shield_icon(BRAND), paused: shield_icon(DISABLED), added: false }
+        Tray { hwnd, normal: shield_icon(BRAND), grey: shield_icon(DISABLED), added: false }
     }
 
-    fn data(&self, paused: bool, tip: &str) -> NOTIFYICONDATAW {
+    fn data(&self, grey: bool, tip: &str) -> NOTIFYICONDATAW {
         let mut d = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
             uID: TRAY_ID,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
             uCallbackMessage: WM_TRAY,
-            hIcon: (if paused { self.paused } else { self.normal }).unwrap_or_default(),
+            hIcon: (if grey { self.grey } else { self.normal }).unwrap_or_default(),
             ..Default::default()
         };
         for (dst, src) in d.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
@@ -138,8 +138,8 @@ impl Tray {
     }
 
     /// 加图标（资源管理器重启后也调这个重新加）。
-    pub fn add(&mut self, paused: bool, tip: &str) {
-        let mut d = self.data(paused, tip);
+    pub fn add(&mut self, grey: bool, tip: &str) {
+        let mut d = self.data(grey, tip);
         unsafe {
             self.added = Shell_NotifyIconW(NIM_ADD, &d).as_bool();
             if self.added {
@@ -151,12 +151,12 @@ impl Tray {
         }
     }
 
-    pub fn update(&mut self, paused: bool, tip: &str) {
+    pub fn update(&mut self, grey: bool, tip: &str) {
         if !self.added {
-            self.add(paused, tip);
+            self.add(grey, tip);
             return;
         }
-        let d = self.data(paused, tip);
+        let d = self.data(grey, tip);
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
         }
@@ -180,7 +180,7 @@ impl Drop for Tray {
                 };
                 let _ = Shell_NotifyIconW(NIM_DELETE, &d);
             }
-            for i in [self.normal, self.paused].into_iter().flatten() {
+            for i in [self.normal, self.grey].into_iter().flatten() {
                 let _ = DestroyIcon(i);
             }
         }

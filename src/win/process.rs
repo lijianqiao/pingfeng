@@ -2,16 +2,22 @@
 //! 微信、飞书都是多进程，窗口和声音常在子进程里，所以要沿父进程往上找。
 //! 但找到了也只认同名进程和规则 childExe 里列出的子进程：在 QQ 里点链接打开的 Chrome，
 //! 父进程也是 QQ，不能把它当成 QQ 藏掉、静音（系统设计「守护 · 目标识别」）。
+//!
+//! 勾了「整套一起藏」的程序另算两种（系统设计「守护 · 整套一起藏」）：
+//! 1. 和它在同一个安装文件夹（含子文件夹）里的程序；盘符根目录、Program Files、Windows、用户目录这类大文件夹不算
+//! 2. 它启动的程序（往上找 4 层），浏览器、命令行和系统程序除外
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::core::PWSTR;
 
@@ -52,6 +58,60 @@ pub fn image_path(pid: u32) -> Option<String> {
     }
 }
 
+/// 进程是不是以管理员身份运行（提升过权限）。连令牌都打不开的，按提升过算（比我们权限高）。
+/// 进程打不开（已退出）返回 false。
+pub fn is_elevated(pid: u32) -> bool {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let r = token_elevated(h);
+        let _ = CloseHandle(h);
+        r.unwrap_or(true)
+    }
+}
+
+/// 屏风自己是不是以管理员身份运行。
+pub fn self_elevated() -> bool {
+    unsafe { token_elevated(GetCurrentProcess()).unwrap_or(false) }
+}
+
+/// # Safety
+/// `process` 是有 PROCESS_QUERY_LIMITED_INFORMATION 权限的有效进程句柄。
+unsafe fn token_elevated(process: HANDLE) -> Option<bool> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        let mut e = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let r = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut e as *mut TOKEN_ELEVATION as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        let _ = CloseHandle(token);
+        r.ok()?;
+        Some(e.TokenIsElevated != 0)
+    }
+}
+
+/// 名单程序（开没开都算）中正在以管理员身份运行、普通权限的屏风藏不了的，按名单顺序返回 id。
+/// 屏风自己是管理员身份时为空（系统设计「可靠性与边界情况」）。
+pub fn elevated_apps(rules: &Rules) -> Vec<String> {
+    if self_elevated() {
+        return Vec::new();
+    }
+    let table = process_table();
+    rules
+        .protected_apps
+        .iter()
+        .filter(|a| table.iter().any(|(&pid, (_, exe))| a.owns(exe) && is_elevated(pid)))
+        .map(|a| a.id.clone())
+        .collect()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProcInfo {
     /// 进程自己的 exe 名
@@ -68,6 +128,95 @@ impl ProcInfo {
     /// 要藏、要静音的：受保护程序，且不属于会议软件
     pub fn is_target(&self) -> bool {
         self.protected.is_some() && self.meeting.is_none()
+    }
+}
+
+/// 不算「安装文件夹」的大文件夹（小写、不带结尾的 \）：Program Files、Windows、用户目录。盘符根目录另判。
+fn banned_dirs() -> Vec<String> {
+    ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemRoot", "USERPROFILE", "ProgramData"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|v| norm(&v))
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// 小写、去掉结尾的 \。
+fn norm(p: &str) -> String {
+    p.trim().trim_end_matches(['\\', '/']).to_lowercase()
+}
+
+/// 这个文件夹能不能当「安装文件夹」：不是盘符根目录，不是大文件夹本身，也不在 Windows 文件夹里面。
+fn install_dir_ok(dir: &str, banned: &[String]) -> bool {
+    let d = norm(dir);
+    if d.len() <= 2 || !d.contains('\\') {
+        return false;
+    }
+    let windows = std::env::var("SystemRoot").map(|v| norm(&v)).unwrap_or_else(|_| r"c:\windows".into());
+    !banned.contains(&d) && d != windows && !d.starts_with(&format!("{windows}\\"))
+}
+
+/// 一次进程快照对应的「整套一起藏」上下文：各程序的安装文件夹，加上按需查的进程路径。
+struct Family<'a> {
+    rules: &'a Rules,
+    /// (程序 id, 安装文件夹，小写不带结尾 \)
+    dirs: Vec<(String, String)>,
+    paths: HashMap<u32, Option<String>>,
+    lookup: &'a dyn Fn(u32) -> Option<String>,
+}
+
+impl<'a> Family<'a> {
+    fn new(
+        rules: &'a Rules,
+        table: &HashMap<u32, (u32, String)>,
+        lookup: &'a dyn Fn(u32) -> Option<String>,
+    ) -> Family<'a> {
+        let mut f = Family { rules, dirs: Vec::new(), paths: HashMap::new(), lookup };
+        let apps: Vec<_> = rules.protected_apps.iter().filter(|a| a.enabled && a.whole_family()).collect();
+        if apps.is_empty() {
+            return f;
+        }
+        let banned = banned_dirs();
+        for app in apps {
+            let mut cands: Vec<String> = app.install_dir.iter().cloned().collect();
+            for (&pid, (_, exe)) in table {
+                if app.exe.iter().any(|e| e.eq_ignore_ascii_case(exe))
+                    && let Some(p) = f.path(pid)
+                    && let Some(dir) = std::path::Path::new(&p).parent()
+                {
+                    cands.push(dir.to_string_lossy().to_string());
+                }
+            }
+            for d in cands {
+                let d = norm(&d);
+                if install_dir_ok(&d, &banned) && !f.dirs.iter().any(|(id, x)| id == &app.id && *x == d) {
+                    f.dirs.push((app.id.clone(), d));
+                }
+            }
+        }
+        f
+    }
+
+    fn path(&mut self, pid: u32) -> Option<String> {
+        let lookup = self.lookup;
+        self.paths.entry(pid).or_insert_with(|| lookup(pid).map(|p| p.to_lowercase())).clone()
+    }
+
+    /// 这个进程的 exe 在哪个整套程序的安装文件夹里。
+    fn by_dir(&mut self, pid: u32) -> Option<String> {
+        if self.dirs.is_empty() {
+            return None;
+        }
+        let p = self.path(pid)?;
+        self.dirs.iter().find(|(_, d)| p.starts_with(&format!("{d}\\"))).map(|(id, _)| id.clone())
+    }
+
+    /// 这个进程本身算不算某个整套程序（exe 同名，或在它的安装文件夹里）。
+    fn member(&mut self, pid: u32, exe: &str) -> Option<String> {
+        if let Some(a) = self.rules.protected_app_of(exe).filter(|a| a.whole_family()) {
+            return Some(a.id.clone());
+        }
+        self.by_dir(pid)
     }
 }
 
@@ -98,7 +247,8 @@ impl Classifier {
             return v.clone();
         }
         let table = process_table();
-        let info = Arc::new(classify(&self.rules, pid, &table));
+        let mut fam = Family::new(&self.rules, &table, &image_path);
+        let info = Arc::new(classify(&self.rules, pid, &table, &mut fam));
         self.cache.insert(pid, info.clone());
         info
     }
@@ -106,8 +256,9 @@ impl Classifier {
     /// 一次快照把当前所有进程都分类好（开始保护时调，之后新会话来时直接查缓存）。
     pub fn prime(&mut self) {
         let table = process_table();
+        let mut fam = Family::new(&self.rules, &table, &image_path);
         for &p in table.keys() {
-            self.cache.entry(p).or_insert_with(|| Arc::new(classify(&self.rules, p, &table)));
+            self.cache.entry(p).or_insert_with(|| Arc::new(classify(&self.rules, p, &table, &mut fam)));
         }
     }
 
@@ -115,15 +266,16 @@ impl Classifier {
     pub fn get_many(&mut self, pids: &[u32]) -> Vec<Arc<ProcInfo>> {
         if pids.iter().any(|p| !self.cache.contains_key(p)) {
             let table = process_table();
+            let mut fam = Family::new(&self.rules, &table, &image_path);
             for &p in pids {
-                self.cache.entry(p).or_insert_with(|| Arc::new(classify(&self.rules, p, &table)));
+                self.cache.entry(p).or_insert_with(|| Arc::new(classify(&self.rules, p, &table, &mut fam)));
             }
         }
         pids.iter().map(|p| self.cache[p].clone()).collect()
     }
 }
 
-fn classify(rules: &Rules, pid: u32, table: &HashMap<u32, (u32, String)>) -> ProcInfo {
+fn classify(rules: &Rules, pid: u32, table: &HashMap<u32, (u32, String)>, fam: &mut Family<'_>) -> ProcInfo {
     let own = table.get(&pid).map(|(_, e)| e.clone()).unwrap_or_default();
     let mut info = ProcInfo { exe: own.clone(), ..Default::default() };
     let mut cur = pid;
@@ -140,13 +292,54 @@ fn classify(rules: &Rules, pid: u32, table: &HashMap<u32, (u32, String)>) -> Pro
         }
         cur = *parent;
     }
+    if info.protected.is_none() && info.meeting.is_none() && has_family(rules) {
+        info.protected = family_of(rules, pid, &own, table, fam);
+    }
     info.never_mute = rules.is_never_mute(&own) || info.meeting.is_some();
     info
+}
+
+fn has_family(rules: &Rules) -> bool {
+    rules.protected_apps.iter().any(|a| a.enabled && a.whole_family())
+}
+
+/// 整套一起藏：同一安装文件夹里的程序，或者它启动的程序（浏览器、命令行和系统程序除外）。
+fn family_of(
+    rules: &Rules,
+    pid: u32,
+    own: &str,
+    table: &HashMap<u32, (u32, String)>,
+    fam: &mut Family<'_>,
+) -> Option<String> {
+    if own.is_empty() || rules.family_excluded(own) || rules.is_never_mute(own) {
+        return None;
+    }
+    if let Some(id) = fam.by_dir(pid) {
+        return Some(id);
+    }
+    let mut cur = pid;
+    for _ in 0..4 {
+        let (parent, _) = table.get(&cur)?;
+        if *parent == 0 || *parent == cur {
+            return None;
+        }
+        cur = *parent;
+        let (_, exe) = table.get(&cur)?;
+        // 经浏览器、命令行、资源管理器开出来的不算它启动的（它们自己在名单里也不往下传）
+        if rules.family_excluded(exe) {
+            return None;
+        }
+        if let Some(id) = fam.member(cur, exe) {
+            return Some(id);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::rules::ProtectedApp;
 
     /// 进程关系照实机抄的：QQ 里点链接打开了 Chrome，Chrome 又开了子进程。
     fn table() -> HashMap<u32, (u32, String)> {
@@ -174,7 +367,8 @@ mod tests {
     fn children_only_when_listed() {
         let rules = Rules::builtin();
         let t = table();
-        let c = |pid| classify(&rules, pid, &t);
+        let none = |_: u32| None;
+        let c = |pid| classify(&rules, pid, &t, &mut Family::new(&rules, &t, &none));
         assert_eq!(c(3824).protected.as_deref(), Some("qq"));
         assert_eq!(c(3900).protected.as_deref(), Some("qq"));
         assert_eq!(c(3901).protected.as_deref(), Some("qq"));
@@ -190,5 +384,72 @@ mod tests {
         assert!(c(501).never_mute);
         assert!(c(502).meeting.is_none());
         assert!(!c(502).never_mute);
+    }
+
+    /// 游戏中心 → 启动器 → 游戏本体：启动器拉起游戏后自己退出了，游戏照样靠安装文件夹认出来；
+    /// 从游戏中心打开的浏览器、命令行不算。
+    #[test]
+    fn whole_family() {
+        let mut rules = Rules::builtin();
+        rules.protected_apps.push(ProtectedApp {
+            id: "custom:gamecenter.exe".into(),
+            name: "游戏中心".into(),
+            exe: vec!["GameCenter.exe".into()],
+            child_exe: Vec::new(),
+            enabled: true,
+            family: Some(true),
+            install_dir: Some(r"D:\Games\Center".into()),
+        });
+        rules.protected_apps.push(ProtectedApp {
+            id: "custom:tool.exe".into(),
+            name: "放在大文件夹里的工具".into(),
+            exe: vec!["tool.exe".into()],
+            child_exe: Vec::new(),
+            enabled: true,
+            family: Some(true),
+            install_dir: Some(r"D:\".into()),
+        });
+        let t: HashMap<u32, (u32, String)> = [
+            (100, (1, "explorer.exe")),
+            (200, (100, "GameCenter.exe")),
+            (201, (200, "Launcher.exe")),
+            (202, (200, "chrome.exe")),
+            (203, (200, "cmd.exe")),
+            (204, (203, "helper.exe")),
+            // 启动器已退出，游戏的父进程不在了
+            (300, (9999, "Game.exe")),
+            (400, (100, "tool.exe")),
+            (401, (100, "other.exe")),
+            (500, (100, "notepad.exe")),
+        ]
+        .into_iter()
+        .map(|(pid, (ppid, exe))| (pid, (ppid, exe.to_string())))
+        .collect();
+        let paths: HashMap<u32, &str> = [
+            (200, r"D:\Games\Center\GameCenter.exe"),
+            (201, r"D:\Games\Center\Launcher.exe"),
+            (202, r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            (203, r"C:\Windows\System32\cmd.exe"),
+            (204, r"E:\x\helper.exe"),
+            (300, r"D:\Games\Center\Games\Foo\Game.exe"),
+            (400, r"D:\tool.exe"),
+            (401, r"D:\other.exe"),
+            (500, r"C:\Windows\notepad.exe"),
+        ]
+        .into_iter()
+        .collect();
+        let lookup = |pid: u32| paths.get(&pid).map(|s| s.to_string());
+        let mut fam = Family::new(&rules, &t, &lookup);
+        let mut c = |pid| classify(&rules, pid, &t, &mut fam).protected;
+        let gc = Some("custom:gamecenter.exe".to_string());
+        assert_eq!(c(200), gc);
+        assert_eq!(c(201), gc, "同一安装文件夹");
+        assert_eq!(c(300), gc, "子文件夹，启动器已退出也认得出");
+        assert_eq!(c(202), None, "从游戏中心打开的浏览器不算");
+        assert_eq!(c(203), None, "命令行不算");
+        assert_eq!(c(204), None, "经命令行开出来的也不算：中间隔着浏览器、命令行就断开");
+        assert_eq!(c(400), Some("custom:tool.exe".to_string()));
+        assert_eq!(c(401), None, "盘符根目录不算安装文件夹");
+        assert_eq!(c(500), None);
     }
 }

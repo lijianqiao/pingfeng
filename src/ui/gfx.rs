@@ -19,13 +19,12 @@ use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1Shadow, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_NONE,
     D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_VECTOR4, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1Geometry,
-    ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1StrokeStyle,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_PROPERTY_TYPE_FLOAT,
+    D2D1_PROPERTY_TYPE_VECTOR4, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
+    ID2D1Factory1, ID2D1Geometry, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -41,7 +40,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory, WICBitmapCacheOnLoad,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -59,7 +58,6 @@ pub mod theme {
     pub const BRAND: u32 = 0x12B886;
     pub const BRAND_ON: u32 = 0x053B2C;
     pub const BRAND_INK: u32 = 0x0B6E55;
-    pub const BRAND_STRONG: u32 = 0x087F5B;
     pub const BRAND_TINT: u32 = 0xE6FAF3;
     pub const BRAND_TINT2: u32 = 0xF4FBF8;
     pub const CARD: u32 = 0xFFFFFF;
@@ -78,11 +76,9 @@ pub mod theme {
     pub const DASHED_BORDER: u32 = 0xC7D0D8;
     pub const TOGGLE_OFF_BORDER: u32 = 0x9AA5B1;
     pub const TOGGLE_OFF_KNOB: u32 = 0x7B8794;
-    pub const BAR: u32 = 0xEEF2F5;
     pub const NEUTRAL_TINT: u32 = 0xF1F3F5;
     pub const PILL_BG: u32 = 0xF1F8F5;
     pub const TIP_BG: u32 = 0xF6F8FA;
-    pub const WARN: u32 = 0xF08C00;
     pub const DANGER_FG: u32 = 0xC92A2A;
     pub const DANGER_BG: u32 = 0xFFF0F0;
     /// 浮层的「玻璃」底：rgba(252,253,254,.94)
@@ -94,7 +90,6 @@ pub mod theme {
     pub const W_REGULAR: i32 = 400;
     pub const W_SEMIBOLD: i32 = 600;
     pub const W_BOLD: i32 = 700;
-    pub const W_BLACK: i32 = 900;
 }
 
 pub fn rgba(hex: u32, a: f32) -> D2D1_COLOR_F {
@@ -168,9 +163,6 @@ pub const SHADOW_TOAST: Shadow = Shadow { ring: 0.08, dy: 14.0, blur: 36.0, alph
 pub const SHADOW_POPUP: Shadow = Shadow { ring: 0.08, dy: 20.0, blur: 50.0, alpha: 0.22 };
 /// 托盘右键小菜单
 pub const SHADOW_MENU: Shadow = Shadow { ring: 0.08, dy: 12.0, blur: 28.0, alpha: 0.18 };
-/// 战报（S5）：0 0 0 1px rgba(31,41,51,.06), 0 30px 70px rgba(31,41,51,.22)
-pub const SHADOW_REPORT: Shadow = Shadow { ring: 0.06, dy: 30.0, blur: 70.0, alpha: 0.22 };
-
 impl Shadow {
     /// 阴影要占的边距：左右、上、下
     pub fn margins(&self) -> (f32, f32, f32) {
@@ -184,8 +176,6 @@ pub struct Text {
     pub layout: IDWriteTextLayout,
     pub w: f32,
     pub h: f32,
-    /// 第一行基线到顶部的距离
-    pub baseline: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -366,11 +356,6 @@ impl Gfx {
         )
     }
 
-    /// 大数字用 Segoe UI（有 Black 字重，数字等宽）
-    pub fn number(&self, s: &str, size: f32, weight: i32, tracking: f32) -> Result<Text> {
-        self.text_in(&HSTRING::from("Segoe UI"), s, TextStyle { size, weight, tracking, max_w: 10_000.0, wrap: false })
-    }
-
     fn text_in(&self, family: &HSTRING, s: &str, st: TextStyle) -> Result<Text> {
         unsafe {
             let fmt = self.dwrite.CreateTextFormat(
@@ -406,7 +391,7 @@ impl Gfx {
             let mut lines = [DWRITE_LINE_METRICS::default(); 1];
             let mut n = 0;
             let _ = layout.GetLineMetrics(Some(&mut lines), &mut n);
-            Ok(Text { layout, w: m.widthIncludingTrailingWhitespace, h: m.height, baseline: lines[0].baseline })
+            Ok(Text { layout, w: m.widthIncludingTrailingWhitespace, h: m.height })
         }
     }
 
@@ -691,30 +676,6 @@ pub fn shadow(dc: &ID2D1DeviceContext, card: R, radius: f32, s: Shadow) {
     }
 }
 
-/// 在圆角矩形里裁剪着画（战报头部的浅底要跟着卡片圆角）。
-pub fn with_clip(gfx: &Gfx, rt: &ID2D1RenderTarget, r: R, radius: f32, f: impl FnOnce()) {
-    unsafe {
-        let Ok(geo) = gfx.d2d.CreateRoundedRectangleGeometry(&r.rounded(radius)) else {
-            f();
-            return;
-        };
-        let params = D2D1_LAYER_PARAMETERS {
-            contentBounds: D2D_RECT_F { left: -1e6, top: -1e6, right: 1e6, bottom: 1e6 },
-            geometricMask: std::mem::ManuallyDrop::new(geo.cast().ok()),
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            maskTransform: Matrix3x2::identity(),
-            opacity: 1.0,
-            opacityBrush: std::mem::ManuallyDrop::new(None),
-            layerOptions: D2D1_LAYER_OPTIONS_NONE,
-        };
-        rt.PushLayer(&params, None);
-        f();
-        rt.PopLayer();
-        // 结构体里的 ManuallyDrop 要自己释放
-        let _ = std::mem::ManuallyDrop::into_inner(params.geometricMask);
-    }
-}
-
 /// 在矩形里裁剪着画（滚动区用，比 PushLayer 轻量）。
 pub fn with_rect_clip(rt: &ID2D1RenderTarget, r: R, f: impl FnOnce()) {
     unsafe {
@@ -724,7 +685,8 @@ pub fn with_rect_clip(rt: &ID2D1RenderTarget, r: R, f: impl FnOnce()) {
     }
 }
 
-/// 离屏画图：按 DIP 尺寸和 DPI 建 WIC 位图，画完返回 (宽, 高, 预乘 BGRA 像素，从上到下)。
+/// 离屏画图：按 DIP 尺寸和 DPI 建 WIC 位图，画完返回 (宽, 高, 预乘 BGRA 像素，从上到下)。界面预览测试用。
+#[cfg(test)]
 pub fn offscreen(
     g: &Gfx,
     w: f32,
@@ -732,6 +694,7 @@ pub fn offscreen(
     dpi: f32,
     f: impl FnOnce(&ID2D1DeviceContext),
 ) -> Result<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Imaging::WICBitmapCacheOnLoad;
     let k = dpi / 96.0;
     let (pw, ph) = ((w * k).ceil() as u32, (h * k).ceil() as u32);
     unsafe {

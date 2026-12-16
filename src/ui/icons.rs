@@ -22,32 +22,23 @@ macro_rules! icon {
 
 use Part::{Circle, Path, Rect};
 
-// 实心盾牌（S2、S3、S4、S5、S6）
+// 实心盾牌（S1–S4、S6）
 icon!(SHIELD, Path("M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z"));
-// 盾牌上的白色对勾（S3 概览/关于、S4、S6）
+// 盾牌上的白色对勾（S3 概览/关于、S6）
 icon!(CHECK, Path("m8.5 12 2.5 2.5 4.5-5"));
-// S5 四格
-icon!(CHAT, Path("M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"));
+// S3「添加程序」：从打开的窗口里选 / 选择 exe 文件
 icon!(WINDOW, Rect(3.0, 4.0, 18.0, 16.0, 2.0), Path("M3 9h18"));
 icon!(FILE, Path("M6 3h9l4 4v14H6z"), Path("M14 3v5h5"));
+// S2 快捷开关「声音」、S3 静音名单程序
 icon!(MUTE, Path("M4 9v6h4l5 4V5L8 9zM22 9l-6 6M16 9l6 6"));
-// S5 按钮「分享」
-icon!(SHARE, Path("M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7M16 6l-4-4-4 4M12 2v13"));
-// S5 提醒行、S3 整屏共享提醒
-icon!(SCREEN_WARN, Rect(3.0, 4.0, 18.0, 13.0, 2.0), Path("M8 21h8M12 8v3M12 14h.01"));
-// 通知铃铛（S2 通知、S5 系统通知横幅）
+// S2 快捷开关「通知」
 icon!(BELL, Path("M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0"));
-// S3 静默拦截通知
+// S3 藏新消息
 icon!(BELL_OFF, Path("M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.9 1.9 0 0 0 3.4 0M3 3l18 18"));
 // S2 头部设置按钮、右键菜单设置
 icon!(SLIDERS, Path("M4 7h10M18 7h2M4 17h4M12 17h8"), Circle(16.0, 7.0, 2.0), Circle(10.0, 17.0, 2.0));
-// S2 快捷开关：自动、图标
-icon!(BOLT, Path("M13 2 4 14h7l-1 8 9-12h-7z"));
+// S2 快捷开关「图标」、S3 隐藏桌面图标
 icon!(MONITOR, Path("M3 4h18v12H3zM8 20h8M12 16v4"));
-// S2 底部、S3 概览：战报、暂停、继续
-icon!(BAR_CHART, Path("M4 20V10M10 20V4M16 20v-7M22 20H2"));
-icon!(PAUSE, Path("M8 5v14M16 5v14"));
-icon!(PLAY, Path("M7 4l12 8-12 8z"));
 // S3 侧栏导航
 icon!(HOME, Path("M3 11 12 3l9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"));
 icon!(APP_WIN, Path("M4 4h16v16H4zM4 9h16"));
@@ -55,7 +46,7 @@ icon!(KEYWORDS, Path("M4 7h16M4 12h10M4 17h7M17 15l4 4M19 11a4 4 0 1 1-8 0 4 4 0
 icon!(KEYBOARD, Path("M2 6h20v12H2zM6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"));
 icon!(VIDEO, Path("M3 6h12v12H3zM15 10l6-3v10l-6-3"));
 icon!(INFO, Circle(12.0, 12.0, 9.0), Path("M12 11v5M12 8h.01"));
-// S3 概览、黑名单、关键词、关于、右键菜单
+// S3 概览、隐藏名单、关键词、关于、右键菜单
 icon!(POWER, Path("M12 2v10M5.6 6.6a8 8 0 1 0 12.8 0"));
 icon!(PLUS, Path("M12 5v14M5 12h14"));
 icon!(CLOSE, Path("M6 6l12 12M18 6 6 18"));
@@ -67,27 +58,38 @@ icon!(CHEVRON_RIGHT, Path("m9 6 6 6-6 6"));
 icon!(CHEVRON_DOWN, Path("m6 9 6 6 6-6"));
 icon!(LOGOUT, Path("M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"));
 icon!(TRASH, Path("M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"));
+// S2 快捷开关「共享」
+icon!(
+    SCREEN_SHARE,
+    Path("M13 3H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-3"),
+    Path("M8 21h8M12 17v4M17 8l5-5M17 3h5v5")
+);
+// 游戏模式（S2 底部、右键菜单）
+icon!(
+    GAMEPAD,
+    Path("M6 11h4M8 9v4M15 12h.01M18 10h.01"),
+    Path(
+        "M17.3 5H6.7a4 4 0 0 0-4 3.6l-.9 7.2a2.5 2.5 0 0 0 2.5 2.7c.9 0 1.5-.4 2-1L8 15h8l1.7 2.5c.5.6 1.1 1 2 1a2.5 2.5 0 0 0 2.5-2.7l-.9-7.2a4 4 0 0 0-4-3.6z"
+    )
+);
+// S3 概览「清场后切到」
+icon!(ARROW_RIGHT, Path("M5 12h14M13 6l6 6-6 6"));
+// 勾选框里的勾
+icon!(TICK, Path("M5 12.5l4.5 4.5L19 7.5"));
 
 /// 单测用：所有 path，保证都能解析
 #[cfg(test)]
 pub const ALL_PATHS: &[&str] = &[
     "M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z",
     "m8.5 12 2.5 2.5 4.5-5",
-    "M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z",
     "M3 9h18",
     "M6 3h9l4 4v14H6z",
     "M14 3v5h5",
     "M4 9v6h4l5 4V5L8 9zM22 9l-6 6M16 9l6 6",
-    "M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7M16 6l-4-4-4 4M12 2v13",
-    "M8 21h8M12 8v3M12 14h.01",
     "M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0",
     "M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.9 1.9 0 0 0 3.4 0M3 3l18 18",
     "M4 7h10M18 7h2M4 17h4M12 17h8",
-    "M13 2 4 14h7l-1 8 9-12h-7z",
     "M3 4h18v12H3zM8 20h8M12 16v4",
-    "M4 20V10M10 20V4M16 20v-7M22 20H2",
-    "M8 5v14M16 5v14",
-    "M7 4l12 8-12 8z",
     "M3 11 12 3l9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z",
     "M4 4h16v16H4zM4 9h16",
     "M4 7h16M4 12h10M4 17h7M17 15l4 4M19 11a4 4 0 1 1-8 0 4 4 0 0 1 8 0",
@@ -105,6 +107,12 @@ pub const ALL_PATHS: &[&str] = &[
     "m6 9 6 6 6-6",
     "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9",
     "M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14",
+    "M13 3H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-3",
+    "M8 21h8M12 17v4M17 8l5-5M17 3h5v5",
+    "M6 11h4M8 9v4M15 12h.01M18 10h.01",
+    "M17.3 5H6.7a4 4 0 0 0-4 3.6l-.9 7.2a2.5 2.5 0 0 0 2.5 2.7c.9 0 1.5-.4 2-1L8 15h8l1.7 2.5c.5.6 1.1 1 2 1a2.5 2.5 0 0 0 2.5-2.7l-.9-7.2a4 4 0 0 0-4-3.6z",
+    "M5 12h14M13 6l6 6-6 6",
+    "M5 12.5l4.5 4.5L19 7.5",
 ];
 
 #[cfg(test)]
@@ -116,20 +124,13 @@ mod tests {
         let all = [
             &SHIELD,
             &CHECK,
-            &CHAT,
             &WINDOW,
             &FILE,
             &MUTE,
-            &SHARE,
-            &SCREEN_WARN,
             &BELL,
             &BELL_OFF,
             &SLIDERS,
-            &BOLT,
             &MONITOR,
-            &BAR_CHART,
-            &PAUSE,
-            &PLAY,
             &HOME,
             &APP_WIN,
             &KEYWORDS,
@@ -147,6 +148,10 @@ mod tests {
             &CHEVRON_DOWN,
             &LOGOUT,
             &TRASH,
+            &SCREEN_SHARE,
+            &GAMEPAD,
+            &ARROW_RIGHT,
+            &TICK,
         ];
         for icon in all {
             for p in icon.parts {

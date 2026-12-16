@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::guard::window::{self, RestoreResult};
 use crate::muter;
-use crate::store::journal::{self, Journal, WindowKind};
+use crate::store::journal::{self, Journal};
 
 pub fn recover(path: &Path) -> anyhow::Result<()> {
     let pending = journal::read_pending(path)?;
@@ -25,7 +25,7 @@ pub fn recover(path: &Path) -> anyhow::Result<()> {
         let unmuted = muter::restore_records(&pending.audio);
         tracing::info!("已取消静音 {unmuted} 路");
         let (mut ok, mut gone, mut still) = (0, 0, 0);
-        for rec in pending.windows.iter().rev().filter(|r| r.kind == WindowKind::Window) {
+        for rec in pending.windows.iter().rev().filter(|r| r.kind.restorable()) {
             match window::restore(rec) {
                 RestoreResult::Restored => ok += 1,
                 RestoreResult::Gone => gone += 1,

@@ -1,10 +1,11 @@
 //! S2 托盘弹窗：左键点托盘图标打开，再点一次、点外面或按 Esc 关闭。
 //!
 //! - 320 宽，贴在任务栏内侧、托盘图标上方，边缘自动收进工作区。
-//! - 头部：状态盾牌块 + 状态词 + 「屏风」（暂停时带剩余分钟）+ 齿轮按钮（打开 S3）。
-//! - 四块 64px 高快捷开关（自动 / 通知 / 声音 / 图标，开 = 薄荷绿实底，带颜色过渡）。
-//! - 主按钮：「立即清场」/「恢复窗口」+ 右侧热键键标；共享中正在保护时灰掉不可点。
-//! - 底部：「战报」（打开上一次 S5）/「暂停 1 小时」（暂停后变「继续」）。
+//! - 头部：状态盾牌块 + 状态词 + 「屏风」+ 齿轮按钮（打开 S3）。
+//! - 四块 64px 高快捷开关（共享 / 通知 / 声音 / 图标，开 = 薄荷绿实底，带颜色过渡）。
+//!   「共享」是共享屏幕时自动清场的总开关。
+//! - 主按钮：「立即清场」/「恢复窗口」+ 右侧老板键键标；共享中正在保护时、游戏模式下灰掉不可点。
+//! - 底部：「窗口找回」/「游戏模式」（勾选，和托盘右键菜单那一项是同一个开关；共享中正在保护时不能勾）。
 //! - 弹窗开着时收到 core 新状态会实时刷新；共享开始那一刻由 ui 自动关掉（静默原则）。
 
 use std::cell::{Cell, RefCell};
@@ -43,8 +44,8 @@ enum Hit {
     Settings,
     Tile(usize),
     Primary,
-    Report,
-    Pause,
+    Recover,
+    Game,
 }
 
 struct Layout {
@@ -52,8 +53,8 @@ struct Layout {
     settings: R,
     tiles: [R; 4],
     primary: R,
-    report: R,
-    pause: R,
+    recover: R,
+    game: R,
 }
 
 impl Layout {
@@ -67,12 +68,12 @@ impl Layout {
         }
         let primary = R::new(ox + 16.0, oy + 148.0, WIDTH - 32.0, 42.0);
         let foot_w = (WIDTH - 12.0 - 4.0) / 2.0;
-        let report = R::new(ox + 6.0, oy + 212.0, foot_w, 40.0);
-        let pause = R::new(ox + 6.0 + foot_w + 4.0, oy + 212.0, foot_w, 40.0);
-        Layout { card, settings, tiles, primary, report, pause }
+        let recover = R::new(ox + 6.0, oy + 212.0, foot_w, 40.0);
+        let game = R::new(ox + 6.0 + foot_w + 4.0, oy + 212.0, foot_w, 40.0);
+        Layout { card, settings, tiles, primary, recover, game }
     }
 
-    fn hit(&self, x: f32, y: f32, primary_locked: bool) -> (bool, Option<Hit>) {
+    fn hit(&self, x: f32, y: f32, snap: &Snapshot) -> (bool, Option<Hit>) {
         if !self.card.contains(x, y) {
             return (false, None);
         }
@@ -85,13 +86,13 @@ impl Layout {
             }
         }
         if self.primary.contains(x, y) {
-            return (true, (!primary_locked).then_some(Hit::Primary));
+            return (true, (!primary_locked(snap)).then_some(Hit::Primary));
         }
-        if self.report.contains(x, y) {
-            return (true, Some(Hit::Report));
+        if self.recover.contains(x, y) {
+            return (true, (!recover_disabled(snap)).then_some(Hit::Recover));
         }
-        if self.pause.contains(x, y) {
-            return (true, Some(Hit::Pause));
+        if self.game.contains(x, y) {
+            return (true, (!game_disabled(snap)).then_some(Hit::Game));
         }
         (true, None)
     }
@@ -169,14 +170,19 @@ pub fn refresh(snap: &Snapshot, config: &Config) {
     });
 }
 
-fn tile_states(snap: &Snapshot, config: &Config) -> [bool; 4] {
-    [!snap.paused(), config.features.mute_notifications, config.features.mute_apps, config.features.hide_desktop_icons]
+fn tile_states(_snap: &Snapshot, config: &Config) -> [bool; 4] {
+    [
+        config.triggers.share_auto,
+        config.features.mute_notifications,
+        config.features.mute_apps,
+        config.features.hide_desktop_icons,
+    ]
 }
 
 fn make_tiles(snap: &Snapshot, config: &Config, rects: [R; 4]) -> [QuickTile; 4] {
     let vals = tile_states(snap, config);
     let mut tiles = [
-        QuickTile::new(&icons::BOLT, "自动", vals[0]),
+        QuickTile::new(&icons::SCREEN_SHARE, "共享", vals[0]),
         QuickTile::new(&icons::BELL, "通知", vals[1]),
         QuickTile::new(&icons::MUTE, "声音", vals[2]),
         QuickTile::new(&icons::MONITOR, "图标", vals[3]),
@@ -188,7 +194,17 @@ fn make_tiles(snap: &Snapshot, config: &Config, rects: [R; 4]) -> [QuickTile; 4]
 }
 
 fn primary_locked(snap: &Snapshot) -> bool {
-    matches!(snap.mode, Mode::Sharing | Mode::Warning)
+    snap.locked || snap.game()
+}
+
+/// 「窗口找回」：保护中（已清场除外）不可点
+fn recover_disabled(snap: &Snapshot) -> bool {
+    snap.protecting && snap.mode != Mode::Manual
+}
+
+/// 「游戏模式」：共享中正在保护时不能勾
+fn game_disabled(snap: &Snapshot) -> bool {
+    snap.locked && !snap.game()
 }
 
 fn build(snap: Snapshot, config: Config) -> Result<State> {
@@ -238,7 +254,7 @@ fn paint(dc: &ID2D1DeviceContext, g: &Gfx, ctx: &PaintCtx<'_>) {
 
     // 头部：42×42 盾牌状态块 + 状态词 + 副标题 + 齿轮按钮
     let (tint, shield_color) = match snap.mode {
-        Mode::Paused => (theme::NEUTRAL_TINT, theme::DISABLED),
+        Mode::Game => (theme::NEUTRAL_TINT, theme::DISABLED),
         Mode::Unguarded => (theme::DANGER_BG, theme::DANGER_FG),
         _ => (theme::BRAND_TINT, theme::BRAND),
     };
@@ -246,12 +262,8 @@ fn paint(dc: &ID2D1DeviceContext, g: &Gfx, ctx: &PaintCtx<'_>) {
     gfx::fill_rrect(dc, ib, 12.0, gfx::rgb(tint));
     g.fill_icon(dc, &icons::SHIELD, (ib.x + 10.0, ib.y + 10.0), 22.0, shield_color);
 
-    let sub_str = match snap.paused_left_ms {
-        Some(ms) if snap.paused() => format!("屏风 · {} 分钟后恢复", (ms / 60_000).max(1)),
-        _ => "屏风".to_string(),
-    };
     if let (Ok(title), Ok(sub)) =
-        (g.text(snap.status_word(), 15.0, theme::W_BOLD, 0.0), g.text(&sub_str, 12.0, theme::W_REGULAR, 0.0))
+        (g.text(snap.status_word(), 15.0, theme::W_BOLD, 0.0), g.text("屏风", 12.0, theme::W_REGULAR, 0.0))
     {
         let th = title.h + 2.0 + sub.h;
         let ty = ib.y + (ib.h - th) / 2.0;
@@ -296,22 +308,41 @@ fn paint(dc: &ID2D1DeviceContext, g: &Gfx, ctx: &PaintCtx<'_>) {
         gfx::draw_text(dc, &t, br.x + 6.0, br.y + 2.0, fg);
     }
 
-    // 底部分割线 + 「战报」「暂停 1 小时 / 继续」
+    // 底部分割线 + 「窗口找回」「游戏模式」
     gfx::draw_line(dc, (ox, oy + 206.5), (ox + WIDTH, oy + 206.5), 1.0, gfx::rgb(theme::LINE));
-    draw_footer_btn(dc, g, layout.report, &icons::BAR_CHART, "战报", hover == Some(Hit::Report));
-    let (p_icon, p_label) = if snap.paused() { (&icons::PLAY, "继续") } else { (&icons::PAUSE, "暂停 1 小时") };
-    draw_footer_btn(dc, g, layout.pause, p_icon, p_label, hover == Some(Hit::Pause));
+    let rd = recover_disabled(snap);
+    let recover = FooterBtn { icon: &icons::REFRESH, label: "窗口找回", check: None, disabled: rd };
+    draw_footer_btn(dc, g, layout.recover, recover, hover == Some(Hit::Recover));
+    let gd = game_disabled(snap);
+    let game = FooterBtn { icon: &icons::GAMEPAD, label: "游戏模式", check: Some(snap.game()), disabled: gd };
+    draw_footer_btn(dc, g, layout.game, game, hover == Some(Hit::Game));
 }
 
-fn draw_footer_btn(dc: &ID2D1DeviceContext, g: &Gfx, r: R, icon: &icons::Icon, label: &str, hover: bool) {
-    if hover {
+/// 底部按钮
+struct FooterBtn<'a> {
+    icon: &'a icons::Icon,
+    label: &'a str,
+    /// 勾选项的勾选状态（画一个小勾选框）；None：普通按钮
+    check: Option<bool>,
+    disabled: bool,
+}
+
+fn draw_footer_btn(dc: &ID2D1DeviceContext, g: &Gfx, r: R, b: FooterBtn<'_>, hover: bool) {
+    let FooterBtn { icon, label, check, disabled } = b;
+    if hover && !disabled {
         gfx::fill_rrect(dc, r, 8.0, gfx::rgba(theme::TEXT1, 0.05));
     }
     let Ok(t) = g.text(label, 13.0, theme::W_REGULAR, 0.0) else { return };
-    let total = 16.0 + 6.0 + t.w;
-    let x = r.x + (r.w - total) / 2.0;
-    g.stroke_icon(dc, icon, (x, r.y + (r.h - 16.0) / 2.0), 16.0, theme::TEXT2, 2.0);
-    gfx::draw_text(dc, &t, x + 22.0, r.y + (r.h - t.h) / 2.0, theme::TEXT1);
+    let (ic, fg) = if disabled { (theme::DISABLED, theme::DISABLED) } else { (theme::TEXT2, theme::TEXT1) };
+    let box_w = if check.is_some() { 14.0 + 8.0 } else { 0.0 };
+    let total = box_w + 16.0 + 6.0 + t.w;
+    let mut x = r.x + (r.w - total) / 2.0;
+    if let Some(on) = check {
+        super::widgets::draw_checkbox(dc, g, R::new(x, r.y + (r.h - 14.0) / 2.0, 14.0, 14.0), on, disabled);
+        x += box_w;
+    }
+    g.stroke_icon(dc, icon, (x, r.y + (r.h - 16.0) / 2.0), 16.0, ic, 2.0);
+    gfx::draw_text(dc, &t, x + 22.0, r.y + (r.h - t.h) / 2.0, fg);
 }
 
 fn redraw(st: &State, now: u64) -> Result<()> {
@@ -345,7 +376,8 @@ enum Action {
     None,
     Close,
     Settings,
-    Report,
+    Recover,
+    Game,
     Input(Input),
     ToggleFeature(usize),
 }
@@ -412,7 +444,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     }
                     st.tracking = true;
                 }
-                let (_, hit) = st.layout.hit(st.layer.dip(x), st.layer.dip(y), primary_locked(&st.snap));
+                let (_, hit) = st.layout.hit(st.layer.dip(x), st.layer.dip(y), &st.snap);
                 if hit != st.hover {
                     st.hover = hit;
                     let _ = redraw(st, now);
@@ -436,20 +468,20 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 None
             }
             WM_LBUTTONDOWN => {
-                st.pressed = st.layout.hit(st.layer.dip(x), st.layer.dip(y), primary_locked(&st.snap)).1;
+                st.pressed = st.layout.hit(st.layer.dip(x), st.layer.dip(y), &st.snap).1;
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
-                let hit = st.layout.hit(st.layer.dip(x), st.layer.dip(y), primary_locked(&st.snap)).1;
+                let hit = st.layout.hit(st.layer.dip(x), st.layer.dip(y), &st.snap).1;
                 if let Some(h) = hit
                     && st.pressed.take() == Some(h)
                 {
                     action = match h {
                         Hit::Settings => Action::Settings,
-                        Hit::Tile(0) | Hit::Pause => Action::Input(Input::TogglePause),
                         Hit::Tile(i) => Action::ToggleFeature(i),
                         Hit::Primary => Action::Input(Input::ToggleClear),
-                        Hit::Report => Action::Report,
+                        Hit::Recover => Action::Recover,
+                        Hit::Game => Action::Game,
                     };
                 }
                 Some(LRESULT(0))
@@ -465,10 +497,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             close();
             super::open_settings();
         }
-        Action::Report => {
+        Action::Recover => {
             close();
-            super::open_last_report();
+            super::send_recover();
         }
+        Action::Game => super::toggle_game_mode(),
         Action::Input(input) => {
             let should_close = input == Input::ToggleClear;
             super::send_input(input);
@@ -478,6 +511,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         Action::ToggleFeature(i) => {
             super::mutate_config(|c| match i {
+                0 => c.triggers.share_auto = !c.triggers.share_auto,
                 1 => c.features.mute_notifications = !c.features.mute_notifications,
                 2 => c.features.mute_apps = !c.features.mute_apps,
                 3 => c.features.hide_desktop_icons = !c.features.hide_desktop_icons,

@@ -2,10 +2,13 @@
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowPlacement, HWND_TOP, SW_HIDE, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPlacement, SetWindowPos,
-    ShowWindow, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    BringWindowToTop, EnumWindows, GW_OWNER, GetForegroundWindow, GetWindow, GetWindowPlacement,
+    GetWindowThreadProcessId, HWND_TOP, IsIconic, MSG, PM_NOREMOVE, PeekMessageW, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT,
+    WINDOWPLACEMENT_FLAGS, WM_USER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::BOOL;
 
@@ -61,6 +64,7 @@ pub fn capture(hwnd: HWND, pid: u32, exe: &str, kind: WindowKind) -> WindowRecor
         kind,
         placement: placement(hwnd),
         at_ms: win::now_ms(),
+        fullscreen: false,
     }
 }
 
@@ -68,6 +72,69 @@ pub fn hide(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
+}
+
+/// 窗口铺满了它所在的整个显示器（全屏游戏、F11 全屏）。最大化的普通窗口留着任务栏，不算。
+pub fn covers_monitor(hwnd: HWND) -> bool {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return false;
+        }
+    }
+    let r = win::rect(hwnd);
+    let m = mi.rcMonitor;
+    r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+}
+
+/// 藏全屏窗口：先最小化让它退出独占全屏，再藏（系统设计「守护 · 整套一起藏 · 全屏游戏」）。
+pub fn hide_fullscreen(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// 放到最前面并给焦点（最小化的先还原）。恢复焦点、清场后切到指定程序用。
+pub fn bring_to_front(hwnd: HWND) -> bool {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if SetForegroundWindow(hwnd).as_bool() {
+            return true;
+        }
+        // 前台锁：挂到当前前台窗口的输入队列上再试一次（AttachThreadInput 要求本线程有消息队列）
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+        let fg = GetForegroundWindow();
+        let fg_tid = if fg.0.is_null() { 0 } else { GetWindowThreadProcessId(fg, None) };
+        let me = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != me && AttachThreadInput(me, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let ok = SetForegroundWindow(hwnd).as_bool();
+        if attached {
+            let _ = AttachThreadInput(me, fg_tid, false);
+        }
+        ok
+    }
+}
+
+/// 有主人的窗口（对话框、菜单之类）不算主窗口。
+fn has_owner(hwnd: HWND) -> bool {
+    unsafe { GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null()) }
+}
+
+/// 浏览器的主窗口：没有主人、不是工具窗、有标题（标题就是当前标签的标题）。
+pub fn is_browser_main(hwnd: HWND) -> bool {
+    !has_owner(hwnd) && !is_tool_window(win::styles(hwnd).1) && !win::title(hwnd).is_empty()
+}
+
+/// 浏览器窗口要不要藏：「藏全部浏览器」时全藏，否则看当前标签标题命中关键词没有。
+/// 只看标题、不记标题（系统设计「数据与存储 · 隐私边界」）。
+pub fn browser_hit(rules: &Rules, hwnd: HWND, exe: &str, all: bool) -> bool {
+    rules.is_browser(exe) && is_browser_main(hwnd) && (all || rules.title_hit(&win::title(hwnd)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +149,9 @@ pub enum RestoreResult {
 /// 按原位置、原最大化/最小化状态恢复，不抢焦点，放到最上层。
 /// 逆序调用（最早隐藏的最后恢复）可以还原原来的前后顺序。
 pub fn restore(rec: &WindowRecord) -> RestoreResult {
+    if rec.kind == WindowKind::DesktopIcons {
+        return show_as_is(rec);
+    }
     let hwnd = win::hwnd_of(rec.hwnd);
     if !win::is_window(hwnd) || win::window_pid(hwnd) != rec.pid {
         return RestoreResult::Gone;
@@ -113,9 +183,21 @@ pub fn show_as_is(rec: &WindowRecord) -> RestoreResult {
     if win::visible(hwnd) { RestoreResult::Restored } else { RestoreResult::StillHidden }
 }
 
-/// 枚举所有要藏的顶层窗口，按 z 序从上到下：可见、没被 DWM 隐藏、尺寸不为 0，
-/// 属于受保护程序，或者是正在显示的系统通知横幅。
-pub fn collect_targets(classifier: &mut Classifier, rules: &Rules) -> Vec<(HWND, u32, String, WindowKind)> {
+/// 全屏窗口恢复并给焦点：SW_RESTORE 让游戏回到全屏。
+pub fn restore_active(rec: &WindowRecord) -> RestoreResult {
+    let hwnd = win::hwnd_of(rec.hwnd);
+    if !win::is_window(hwnd) || win::window_pid(hwnd) != rec.pid {
+        return RestoreResult::Gone;
+    }
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    }
+    bring_to_front(hwnd);
+    if win::visible(hwnd) { RestoreResult::Restored } else { RestoreResult::StillHidden }
+}
+
+/// 所有顶层窗口，按 z 序从上到下。
+pub fn top_windows() -> Vec<HWND> {
     let mut all: Vec<HWND> = Vec::new();
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
         let v = unsafe { &mut *(lp.0 as *mut Vec<HWND>) };
@@ -125,7 +207,49 @@ pub fn collect_targets(classifier: &mut Classifier, rules: &Rules) -> Vec<(HWND,
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut all as *mut Vec<HWND> as isize));
     }
-    let cands: Vec<HWND> = all
+    all
+}
+
+/// 用户看得见的主窗口：可见（或最小化）、没被 DWM 隐藏、没有主人、不是工具窗、有标题。
+/// 「从打开的窗口里选」和「清场后切到」用。
+pub fn is_app_window(hwnd: HWND) -> bool {
+    win::visible(hwnd)
+        && !win::cloaked(hwnd)
+        && !has_owner(hwnd)
+        && !is_tool_window(win::styles(hwnd).1)
+        && {
+            let r = win::rect(hwnd);
+            r.right > r.left && r.bottom > r.top
+        }
+        && !win::title(hwnd).is_empty()
+}
+
+/// 现在看得见的浏览器主窗口有几个（只数不看标题，排查关键词没命中用）。
+pub fn shown_browser_windows(rules: &Rules) -> usize {
+    let table = crate::win::process::process_table();
+    top_windows()
+        .into_iter()
+        .filter(|&h| win::visible(h) && !win::cloaked(h) && is_browser_main(h))
+        .filter(|&h| table.get(&win::window_pid(h)).is_some_and(|(_, exe)| rules.is_browser(exe)))
+        .count()
+}
+
+/// 「清场后切到」：这个程序最上面的主窗口（没有就 None，不替你启动）。
+pub fn main_window_of(exe: &str) -> Option<HWND> {
+    let table = crate::win::process::process_table();
+    top_windows()
+        .into_iter()
+        .find(|&h| is_app_window(h) && table.get(&win::window_pid(h)).is_some_and(|(_, e)| e.eq_ignore_ascii_case(exe)))
+}
+
+/// 枚举所有要藏的顶层窗口，按 z 序从上到下：可见、没被 DWM 隐藏、尺寸不为 0，
+/// 属于受保护程序，或者是正在显示的系统通知横幅，或者是要藏的浏览器窗口（all_browsers：藏全部浏览器）。
+pub fn collect_targets(
+    classifier: &mut Classifier,
+    rules: &Rules,
+    all_browsers: bool,
+) -> Vec<(HWND, u32, String, WindowKind)> {
+    let cands: Vec<HWND> = top_windows()
         .into_iter()
         .filter(|&h| {
             let r = win::rect(h);
@@ -143,6 +267,8 @@ pub fn collect_targets(classifier: &mut Classifier, rules: &Rules) -> Vec<(HWND,
                 if is_tool_window(win::styles(h).1) { WindowKind::Popup } else { WindowKind::Window }
             } else if is_system_toast(rules, h, &info.exe) {
                 WindowKind::Toast
+            } else if info.meeting.is_none() && browser_hit(rules, h, &info.exe, all_browsers) {
+                WindowKind::Window
             } else {
                 return None;
             };

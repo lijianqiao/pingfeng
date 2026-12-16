@@ -34,6 +34,15 @@ pub enum WindowKind {
     Popup,
     /// Windows 系统通知横幅：只藏不恢复，不写恢复日志；下一条通知来时系统自己会再显示它
     Toast,
+    /// 桌面图标层（资源管理器的 SysListView32）：清场时藏，恢复时原样显示
+    DesktopIcons,
+}
+
+impl WindowKind {
+    /// 结束保护、崩溃恢复时要还原的
+    pub fn restorable(self) -> bool {
+        matches!(self, WindowKind::Window | WindowKind::DesktopIcons)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +55,9 @@ pub struct WindowRecord {
     pub placement: Placement,
     /// 记录时距开机的毫秒数
     pub at_ms: u64,
+    /// 铺满整个显示器（全屏游戏）：藏之前先最小化，恢复时 SW_RESTORE
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fullscreen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +260,7 @@ mod tests {
             kind: WindowKind::Window,
             placement: Placement { show_cmd: 1, normal: (x, 0, x + 100, 100), ..Default::default() },
             at_ms: 0,
+            fullscreen: false,
         }
     }
 

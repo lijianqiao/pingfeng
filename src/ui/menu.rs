@@ -1,8 +1,8 @@
-//! 托盘右键自绘小菜单：三项「窗口找回」「设置」「退出」。
+//! 托盘右键自绘小菜单：「窗口找回」「游戏模式」（勾选项）「设置」「退出」。
 //!
 //! 样式与 S2 一致（白底圆角卡片 + 阴影 + 悬停底色），出在鼠标附近、任务栏上方。
 //! 点外面 / Esc 关闭；创建后设防采集（WDA_EXCLUDEFROMCAPTURE）。
-//! 保护中（非手动清场）时「窗口找回」灰掉不可点。
+//! 保护中（非已清场）时「窗口找回」灰掉不可点；共享中正在保护时「游戏模式」灰掉不能勾。
 
 use std::cell::RefCell;
 
@@ -23,6 +23,28 @@ use super::icons::{self, Icon};
 use super::layer::{self, Layer};
 use crate::core::Snapshot;
 use crate::core::machine::Mode;
+
+/// 菜单项能不能点、游戏模式勾没勾
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Flags {
+    pub recover_disabled: bool,
+    pub game: bool,
+    pub game_disabled: bool,
+}
+
+impl Flags {
+    fn of(snap: &Snapshot) -> Flags {
+        Flags {
+            recover_disabled: snap.protecting && snap.mode != Mode::Manual,
+            game: snap.game(),
+            game_disabled: snap.locked && !snap.game(),
+        }
+    }
+
+    fn disabled(&self, i: usize) -> bool {
+        (i == 0 && self.recover_disabled) || (i == 1 && self.game_disabled)
+    }
+}
 use crate::win;
 
 const CLASS: windows::core::PCWSTR = w!("PingfengTrayMenu");
@@ -31,12 +53,12 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const POP_MS: u64 = 200;
 
 pub(super) const WIDTH: f32 = 152.0;
-pub(super) const HEIGHT: f32 = 131.0;
+pub(super) const HEIGHT: f32 = 169.0;
 const RADIUS: f32 = 12.0;
 
 struct Layout {
     card: R,
-    items: [R; 3],
+    items: [R; 4],
     sep_y: f32,
 }
 
@@ -48,26 +70,19 @@ impl Layout {
         let r1 = R::new(ox + 6.0, oy + 44.0, iw, 36.0);
         let sep_y = oy + 84.5;
         let r2 = R::new(ox + 6.0, oy + 89.0, iw, 36.0);
-        Layout { card, items: [r0, r1, r2], sep_y }
+        let r3 = R::new(ox + 6.0, oy + 127.0, iw, 36.0);
+        Layout { card, items: [r0, r1, r2, r3], sep_y }
     }
 
-    fn hit(&self, x: f32, y: f32, recover_disabled: bool) -> Option<usize> {
-        for (i, r) in self.items.iter().enumerate() {
-            if r.contains(x, y) {
-                if i == 0 && recover_disabled {
-                    return None;
-                }
-                return Some(i);
-            }
-        }
-        None
+    fn hit(&self, x: f32, y: f32, flags: Flags) -> Option<usize> {
+        self.items.iter().position(|r| r.contains(x, y)).filter(|&i| !flags.disabled(i))
     }
 }
 
 struct State {
     layer: Layer,
     layout: Layout,
-    recover_disabled: bool,
+    flags: Flags,
     pop: Option<Tween>,
     hover: Option<usize>,
     pressed: Option<usize>,
@@ -89,8 +104,7 @@ pub fn close() {
 pub fn show(snap: &Snapshot) {
     super::popup::close();
     close();
-    let recover_disabled = snap.protecting && snap.mode != Mode::Manual;
-    match build(recover_disabled) {
+    match build(Flags::of(snap)) {
         Ok(st) => STATE.with(|s| *s.borrow_mut() = Some(st)),
         Err(e) => {
             tracing::warn!("托盘右键菜单打不开：{e}");
@@ -99,7 +113,25 @@ pub fn show(snap: &Snapshot) {
     }
 }
 
-fn build(recover_disabled: bool) -> Result<State> {
+/// core 状态变了：菜单开着就更新能不能点、勾没勾。
+pub fn refresh(snap: &Snapshot) {
+    STATE.with(|s| {
+        if let Ok(mut b) = s.try_borrow_mut()
+            && let Some(st) = b.as_mut()
+        {
+            let f = Flags::of(snap);
+            if f != st.flags {
+                st.flags = f;
+                if st.hover.is_some_and(|i| f.disabled(i)) {
+                    st.hover = None;
+                }
+                let _ = redraw(st);
+            }
+        }
+    });
+}
+
+fn build(flags: Flags) -> Result<State> {
     layer::register(CLASS, Some(wndproc));
     let (side, top, bottom) = SHADOW_MENU.margins();
     let (win_w, win_h) = (WIDTH + 2.0 * side, top + HEIGHT + bottom);
@@ -110,7 +142,7 @@ fn build(recover_disabled: bool) -> Result<State> {
     let st = State {
         layer,
         layout,
-        recover_disabled,
+        flags,
         pop: Some(Tween::new(now, POP_MS, POP)),
         hover: None,
         pressed: None,
@@ -125,16 +157,18 @@ fn build(recover_disabled: bool) -> Result<State> {
     Ok(st)
 }
 
-fn paint(dc: &ID2D1DeviceContext, g: &Gfx, layout: &Layout, recover_disabled: bool, hover: Option<usize>) {
+fn paint(dc: &ID2D1DeviceContext, g: &Gfx, layout: &Layout, flags: Flags, hover: Option<usize>) {
     gfx::shadow(dc, layout.card, RADIUS, SHADOW_MENU);
     gfx::fill_rrect(dc, layout.card, RADIUS, gfx::rgba(theme::POPUP_GLASS, theme::GLASS_ALPHA));
 
-    let defs: [(&Icon, &str, bool); 3] = [
-        (&icons::REFRESH, "窗口找回", recover_disabled),
-        (&icons::SLIDERS, "设置", false),
-        (&icons::LOGOUT, "退出", false),
+    let defs: [(&Icon, &str); 4] = [
+        (&icons::REFRESH, "窗口找回"),
+        (&icons::GAMEPAD, "游戏模式"),
+        (&icons::SLIDERS, "设置"),
+        (&icons::LOGOUT, "退出"),
     ];
-    for (i, ((icon, label, disabled), &r)) in defs.iter().zip(&layout.items).enumerate() {
+    for (i, ((icon, label), &r)) in defs.iter().zip(&layout.items).enumerate() {
+        let disabled = &flags.disabled(i);
         if !disabled && hover == Some(i) {
             gfx::fill_rrect(dc, r, 8.0, gfx::rgba(theme::TEXT1, 0.05));
         }
@@ -142,6 +176,10 @@ fn paint(dc: &ID2D1DeviceContext, g: &Gfx, layout: &Layout, recover_disabled: bo
         g.stroke_icon(dc, icon, (r.x + 12.0, r.y + (r.h - 16.0) / 2.0), 16.0, ic, 1.9);
         if let Ok(t) = g.text(label, 13.0, theme::W_REGULAR, 0.0) {
             gfx::draw_text(dc, &t, r.x + 12.0 + 16.0 + 10.0, r.y + (r.h - t.h) / 2.0, fg);
+        }
+        if i == 1 && flags.game {
+            let c = if *disabled { theme::DISABLED } else { theme::BRAND };
+            g.stroke_icon(dc, &icons::TICK, (r.right() - 12.0 - 14.0, r.y + (r.h - 14.0) / 2.0), 14.0, c, 2.2);
         }
     }
     gfx::draw_line(
@@ -154,13 +192,14 @@ fn paint(dc: &ID2D1DeviceContext, g: &Gfx, layout: &Layout, recover_disabled: bo
 }
 
 fn redraw(st: &State) -> Result<()> {
-    st.layer.draw(|dc, g| paint(dc, g, &st.layout, st.recover_disabled, st.hover))
+    st.layer.draw(|dc, g| paint(dc, g, &st.layout, st.flags, st.hover))
 }
 
 enum Action {
     None,
     Close,
     Recover,
+    Game,
     Settings,
     Quit,
 }
@@ -231,7 +270,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     }
                     st.tracking = true;
                 }
-                let hit = st.layout.hit(st.layer.dip(x), st.layer.dip(y), st.recover_disabled);
+                let hit = st.layout.hit(st.layer.dip(x), st.layer.dip(y), st.flags);
                 if hit != st.hover {
                     st.hover = hit;
                     let _ = redraw(st);
@@ -255,17 +294,18 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 None
             }
             WM_LBUTTONDOWN => {
-                st.pressed = st.layout.hit(st.layer.dip(x), st.layer.dip(y), st.recover_disabled);
+                st.pressed = st.layout.hit(st.layer.dip(x), st.layer.dip(y), st.flags);
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
-                let hit = st.layout.hit(st.layer.dip(x), st.layer.dip(y), st.recover_disabled);
+                let hit = st.layout.hit(st.layer.dip(x), st.layer.dip(y), st.flags);
                 if let Some(idx) = hit
                     && st.pressed.take() == Some(idx)
                 {
                     action = match idx {
                         0 => Action::Recover,
-                        1 => Action::Settings,
+                        1 => Action::Game,
+                        2 => Action::Settings,
                         _ => Action::Quit,
                     };
                 }
@@ -282,6 +322,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             close();
             super::send_recover();
         }
+        Action::Game => {
+            close();
+            super::toggle_game_mode();
+        }
         Action::Settings => {
             close();
             super::open_settings();
@@ -296,7 +340,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 
 /// 离屏预览（ui_preview 测试用）。
 #[cfg(test)]
-pub(super) fn paint_preview(dc: &ID2D1DeviceContext, g: &Gfx, recover_disabled: bool, hover: Option<usize>, card: R) {
+pub(super) fn paint_preview(dc: &ID2D1DeviceContext, g: &Gfx, flags: Flags, hover: Option<usize>, card: R) {
     let layout = Layout::at(card);
-    paint(dc, g, &layout, recover_disabled, hover);
+    paint(dc, g, &layout, flags, hover);
 }

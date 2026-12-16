@@ -1,8 +1,8 @@
 //! S6 首次引导：首次运行时（config.first_run_done == false）显示，三步完成初始配置。
 //!
-//! 1. 选聊天软件（黑名单程序开关，不含添加程序）
-//! 2. 选会议软件（会议软件开关 + 待适配标记）
-//! 3. 按一次热键试试（实时感应手动清场与恢复，并提示敏感标签请单独放一个窗口）
+//! 1. 选要藏的程序（隐藏名单内置程序的开关；自己加程序去设置窗「隐藏名单」）
+//! 2. 选触发方式（老板键；共享屏幕时自动清场总开关 + 各会议软件开关）
+//! 3. 按一次老板键试试（实时感应清场与恢复），提示「浏览器里的敏感标签请单独放一个窗口」和「建议开机启动」
 //!
 //! - 窗口采用与设置窗相同的普通可激活窗口 + ID2D1HwndRenderTarget，创建后立即设防采集。
 //! - 共享开始时自动关闭且不标记 first_run_done，等共享结束后再出现（静默原则）。
@@ -67,7 +67,9 @@ pub(super) enum HitTarget {
     Next,
     Finish,
     ToggleBuiltin(String),
+    ShareAuto,
     ToggleMeeting(String),
+    Autostart,
 }
 
 pub(super) struct View<'a> {
@@ -309,9 +311,9 @@ pub(super) fn paint_window(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>) ->
     let x = 28.0;
     let w = WIN_W - 56.0;
     let title = match v.step {
-        0 => "选择要隐藏的聊天软件",
-        1 => "选择常用的会议软件",
-        _ => "按一次热键试试清场",
+        0 => "选择要藏的程序",
+        1 => "选择触发方式",
+        _ => "按一次老板键试试",
     };
     let mut content_top = TITLE_H + 6.0;
     if let Ok(t) = g.text(title, 20.0, theme::W_BOLD, 0.0) {
@@ -357,23 +359,76 @@ pub(super) fn paint_window(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>) ->
                     body_hits.push((r, target));
                     y += LIST_ROW_H + 8.0;
                 }
+                if let Ok(t) = g.text_wrap(
+                    "别的程序（比如游戏）以后在设置的「隐藏名单」里添加，可以直接从打开的窗口里选。",
+                    12.0,
+                    theme::W_REGULAR,
+                    w - 4.0,
+                ) {
+                    gfx::draw_text(rt, &t, x + 2.0, y + 2.0, theme::TEXT3);
+                    y += t.h + 6.0;
+                }
             }
             1 => {
+                // 老板键（只展示，在设置里改）
+                let r = R::new(x, y, w, LIST_ROW_H);
+                widgets::draw_list_row(rt, r, None, false);
+                g.stroke_icon(rt, &icons::KEYBOARD, (r.x + 16.0, r.y + (r.h - 20.0) / 2.0), 20.0, theme::TEXT2, 1.8);
+                if let (Ok(t), Ok(s)) = (
+                    g.text("老板键", 14.0, theme::W_REGULAR, 0.0),
+                    g.text("随时按一下清场，再按一下恢复", 12.0, theme::W_REGULAR, 0.0),
+                ) {
+                    let th = t.h + 2.0 + s.h;
+                    let ty = r.y + (r.h - th) / 2.0;
+                    gfx::draw_text(rt, &t, r.x + 52.0, ty, theme::TEXT1);
+                    gfx::draw_text(rt, &s, r.x + 52.0, ty + t.h + 2.0, theme::TEXT3);
+                }
+                let combo = Hotkey::parse(&v.config.hotkeys.toggle_clear)
+                    .map(|k| k.format())
+                    .unwrap_or_else(|| v.config.hotkeys.toggle_clear.clone());
+                let kw = widgets::measure_keycaps(g, &combo, false);
+                widgets::draw_keycaps(rt, g, &combo, r.right() - 16.0 - kw, r.y + (r.h - KEYCAP_H) / 2.0, false, false);
+                y += LIST_ROW_H + 8.0;
+
+                // 共享屏幕时自动清场（总开关）
+                let share = v.config.triggers.share_auto;
+                let r = R::new(x, y, w, LIST_ROW_H);
+                let target = HitTarget::ShareAuto;
+                widgets::draw_list_row(rt, r, None, v.hover.as_ref() == Some(&target));
+                g.stroke_icon(
+                    rt,
+                    &icons::SCREEN_SHARE,
+                    (r.x + 16.0, r.y + (r.h - 20.0) / 2.0),
+                    20.0,
+                    theme::TEXT2,
+                    1.8,
+                );
+                if let Ok(t) = g.text("共享屏幕时自动清场", 14.0, theme::W_REGULAR, 0.0) {
+                    gfx::draw_text(rt, &t, r.x + 52.0, r.y + (r.h - t.h) / 2.0, theme::TEXT1);
+                }
+                let tr = R::new(r.right() - 16.0 - TOGGLE_W, r.y + (r.h - TOGGLE_H) / 2.0, TOGGLE_W, TOGGLE_H);
+                let (prog, started) = v.toggles.sync("ob:share", share, v.now);
+                animating |= started;
+                widgets::draw_toggle(rt, tr, prog);
+                body_hits.push((r, target));
+                y += LIST_ROW_H + 8.0;
+
                 for app in &v.base_rules.meeting_apps {
-                    let r = R::new(x, y, w, LIST_ROW_H);
+                    let r = R::new(x + 24.0, y, w - 24.0, LIST_ROW_H);
                     let on = v.config.meeting_enabled(&app.id);
                     let target = HitTarget::ToggleMeeting(app.id.clone());
-                    widgets::draw_list_row(rt, r, None, v.hover.as_ref() == Some(&target));
+                    widgets::draw_list_row(rt, r, None, share && v.hover.as_ref() == Some(&target));
                     draw_app_icon(
                         rt,
                         g,
-                        R::new(r.x + 16.0, r.y + (r.h - 32.0) / 2.0, 32.0, 32.0),
+                        R::new(r.x + 16.0, r.y + (r.h - 28.0) / 2.0, 28.0, 28.0),
                         v.app_icons.get(&format!("meet:{}", app.id)),
                         &icons::VIDEO,
                     );
-                    let mut lr = r.x + 62.0;
+                    let mut lr = r.x + 56.0;
                     if let Ok(t) = g.text(&app.name, 14.0, theme::W_REGULAR, 0.0) {
-                        gfx::draw_text(rt, &t, lr, r.y + (r.h - t.h) / 2.0, theme::TEXT1);
+                        let fg = if share { theme::TEXT1 } else { theme::DISABLED };
+                        gfx::draw_text(rt, &t, lr, r.y + (r.h - t.h) / 2.0, fg);
                         lr += t.w;
                     }
                     if app.warn_classes.is_empty()
@@ -388,7 +443,11 @@ pub(super) fn paint_window(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>) ->
                     let (prog, started) = v.toggles.sync(&format!("ob:mt:{}", app.id), on, v.now);
                     animating |= started;
                     widgets::draw_toggle(rt, tr, prog);
-                    body_hits.push((r, target));
+                    if share {
+                        body_hits.push((r, target));
+                    } else {
+                        gfx::fill_rrect(rt, tr.inflate(1.0), TOGGLE_H / 2.0 + 1.0, gfx::rgba(theme::CARD, 0.6));
+                    }
                     y += LIST_ROW_H + 8.0;
                 }
             }
@@ -418,7 +477,7 @@ pub(super) fn paint_window(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>) ->
                         }
                     }
                     Trial::Done => {
-                        if let Ok(t) = g.text("已完成，随时按热键清场或恢复", 14.0, theme::W_SEMIBOLD, 0.0)
+                        if let Ok(t) = g.text("好了，以后随时按老板键清场或恢复", 14.0, theme::W_SEMIBOLD, 0.0)
                         {
                             let total = 20.0 + 8.0 + t.w;
                             let pr = R::new(
@@ -453,7 +512,28 @@ pub(super) fn paint_window(rt: &ID2D1RenderTarget, g: &Gfx, v: &mut View<'_>) ->
                 {
                     gfx::draw_text(rt, &t, tip_r.x + 42.0, tip_r.y + (tip_r.h - t.h) / 2.0, theme::TEXT_TIP);
                 }
-                y += 52.0;
+                y += 52.0 + 8.0;
+
+                // 建议开机启动
+                let r = R::new(x, y, w, LIST_ROW_H);
+                let target = HitTarget::Autostart;
+                widgets::draw_list_row(rt, r, None, v.hover.as_ref() == Some(&target));
+                g.stroke_icon(rt, &icons::POWER, (r.x + 16.0, r.y + (r.h - 20.0) / 2.0), 20.0, theme::TEXT2, 1.8);
+                if let (Ok(t), Ok(s)) = (
+                    g.text("开机启动", 14.0, theme::W_REGULAR, 0.0),
+                    g.text("建议打开，开机后老板键就能用", 12.0, theme::W_REGULAR, 0.0),
+                ) {
+                    let th = t.h + 2.0 + s.h;
+                    let ty = r.y + (r.h - th) / 2.0;
+                    gfx::draw_text(rt, &t, r.x + 52.0, ty, theme::TEXT1);
+                    gfx::draw_text(rt, &s, r.x + 52.0, ty + t.h + 2.0, theme::TEXT3);
+                }
+                let tr = R::new(r.right() - 16.0 - TOGGLE_W, r.y + (r.h - TOGGLE_H) / 2.0, TOGGLE_W, TOGGLE_H);
+                let (prog, started) = v.toggles.sync("ob:boot", v.config.autostart, v.now);
+                animating |= started;
+                widgets::draw_toggle(rt, tr, prog);
+                body_hits.push((r, target));
+                y += LIST_ROW_H;
             }
         }
         end_y = y;
@@ -549,7 +629,7 @@ enum Action {
     Invalidate,
     MoveWindow(RECT),
     Dismiss(bool), // true = 打开设置窗 S3
-    CommitConfig(Config),
+    CommitConfig(Box<Config>),
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -698,13 +778,23 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                                 st.base_rules.protected_apps.iter().find(|a| a.id == id).is_none_or(|a| a.enabled);
                             let cur = st.config.blacklist.get(&id).copied().unwrap_or(def);
                             st.config.blacklist.insert(id, !cur);
-                            actions.push(Action::CommitConfig(st.config.clone()));
+                            actions.push(Action::CommitConfig(Box::new(st.config.clone())));
                             actions.push(Action::Invalidate);
                         }
                         HitTarget::ToggleMeeting(id) => {
                             let cur = st.config.meeting_enabled(&id);
                             st.config.meeting_apps.insert(id, !cur);
-                            actions.push(Action::CommitConfig(st.config.clone()));
+                            actions.push(Action::CommitConfig(Box::new(st.config.clone())));
+                            actions.push(Action::Invalidate);
+                        }
+                        HitTarget::ShareAuto => {
+                            st.config.triggers.share_auto = !st.config.triggers.share_auto;
+                            actions.push(Action::CommitConfig(Box::new(st.config.clone())));
+                            actions.push(Action::Invalidate);
+                        }
+                        HitTarget::Autostart => {
+                            st.config.autostart = !st.config.autostart;
+                            actions.push(Action::CommitConfig(Box::new(st.config.clone())));
                             actions.push(Action::Invalidate);
                         }
                     }
@@ -735,7 +825,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             },
-            Action::CommitConfig(cfg) => super::commit_config(cfg),
+            Action::CommitConfig(cfg) => super::commit_config(*cfg),
             Action::Dismiss(open_s3) => {
                 super::mutate_config(|c| c.first_run_done = true);
                 close_silent();

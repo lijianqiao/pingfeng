@@ -1,9 +1,10 @@
-//! S3 设置窗（820×580，6 页）：普通可激活窗口 + ID2D1HwndRenderTarget + 嵌入系统 EDIT 控件。
+//! S3 设置窗（820×580，5 页）：普通可激活窗口 + ID2D1HwndRenderTarget + 嵌入系统 EDIT 控件。
 //!
 //! - 只能开一个：已开着就激活到前台。
 //! - 创建后立刻设防采集（WDA_EXCLUDEFROMCAPTURE），Win11 开系统圆角和局部云母（标题栏+左侧栏），
 //!   右侧内容区纯色，确保关键词页嵌入的 Win32 EDIT 子控件文字清晰且原生支持中文输入法。
 //! - 收到 WM_DPICHANGED 按建议矩形挪动并重建 DPI 相关资源（RenderTarget 尺寸、EDIT 字体）。
+//! - 网页关键词页开着时每秒刷新一次实时预览（最前面的浏览器窗口标题）。
 //! - 共享开始那一刻由 ui 自动关掉（静默原则）；关闭后立刻释放 D2D 资源（gfx::trim）。
 
 use std::cell::RefCell;
@@ -41,16 +42,20 @@ use windows::core::{PCWSTR, Result, w};
 
 use super::gfx::{self, Gfx, R, theme};
 use super::layer;
-use super::settings_pages::{self, HitTarget, HotkeySlot, SIDEBAR_W, TITLE_H, Tab, View, WIN_H, WIN_W};
+use super::picker::{self, Purpose};
+use super::settings_pages::{self, HitTarget, KwPreview, SIDEBAR_W, TITLE_H, Tab, View, WIN_H, WIN_W};
 use super::tray;
 use super::widgets::{ScrollView, ToggleAnims};
 use crate::core::Snapshot;
-use crate::store::config::{Config, CustomApp, Hotkey};
-use crate::store::rules::Rules;
+use crate::guard::window;
+use crate::store::config::{Config, CustomApp, Hotkey, SwitchTo};
+use crate::store::rules::{self, Rules};
 use crate::win::{self, app_info};
 
 const CLASS: PCWSTR = w!("PingfengSettings");
 const TIMER_ANIM: usize = 1;
+/// 网页关键词页的实时预览，每秒刷新
+const TIMER_PREVIEW: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_KW_COMMIT: u32 = WM_APP + 20;
 const WM_KW_CANCEL: u32 = WM_APP + 21;
@@ -83,8 +88,12 @@ struct State {
     kw_edit_rect: Option<R>,
     edit_shown: bool,
     blacklist_err: Option<String>,
-    recording: Option<HotkeySlot>,
-    hotkey_err: Option<(HotkeySlot, String)>,
+    add_open: bool,
+    kw_preview: Option<KwPreview>,
+    /// 隐藏名单页：正以管理员身份运行、屏风藏不了的程序 id
+    elevated: Vec<String>,
+    recording: bool,
+    hotkey_err: Option<String>,
     licenses_open: bool,
 }
 
@@ -142,13 +151,15 @@ pub fn open(snap: Snapshot, config: Config, base_rules: Rules) {
     }
 }
 
-/// 关闭设置窗并释放 D2D 资源。若正在录制热键则恢复原热键。
+/// 关闭设置窗并释放 D2D 资源。若正在录制老板键则恢复原来的。
 pub fn close() {
+    // 窗口选择框挂在设置窗下面，先关它
+    picker::close();
     let mut was_recording = false;
     let old = STATE.with(|s| {
         s.try_borrow_mut().ok().and_then(|mut b| {
             let st = b.take()?;
-            was_recording = st.recording.is_some();
+            was_recording = st.recording;
             Some(st)
         })
     });
@@ -177,7 +188,7 @@ pub fn refresh(snap: &Snapshot, config: &Config) {
     }
 }
 
-/// 加载设置窗需要展示的程序图标（黑名单 + 会议软件）。
+/// 加载设置窗需要展示的程序图标（隐藏名单 + 会议软件 + 清场后切到）。
 pub(super) fn load_app_icons(
     g: &Gfx,
     base_rules: &Rules,
@@ -196,6 +207,7 @@ pub(super) fn load_app_icons(
         let path = custom_paths
             .get(&app.exe.to_ascii_lowercase())
             .cloned()
+            .or_else(|| (!app.path.is_empty()).then(|| app.path.clone()))
             .or_else(|| app_info::find_exe_path(std::slice::from_ref(&app.exe), &running));
         let icon = path.and_then(|p| g.exe_icon(&p, px));
         out.insert(key, icon);
@@ -205,7 +217,52 @@ pub(super) fn load_app_icons(
         let icon = app_info::find_exe_path(&app.exe, &running).and_then(|p| g.exe_icon(&p, px));
         out.insert(key, icon);
     }
+    if let Some(s) = &config.switch_to {
+        let path = (!s.path.is_empty())
+            .then(|| s.path.clone())
+            .or_else(|| app_info::find_exe_path(std::slice::from_ref(&s.exe), &running));
+        out.insert(format!("switch:{}", s.exe.to_ascii_lowercase()), path.and_then(|p| g.exe_icon(&p, px)));
+    }
     out
+}
+
+/// 实时预览：z 序最上面的浏览器主窗口的标题，和老板键清场时会不会藏它。None：没有打开的浏览器窗口。
+/// 标题只显示在设置窗里，不存、不写日志。
+/// 刷新当前页上随外面变化的内容（网页关键词页的实时预览、隐藏名单页的管理员提示），变了返回 true。
+fn refresh_live(st: &mut State) -> bool {
+    match st.tab {
+        Tab::Keywords => {
+            let pv = kw_preview(&st.base_rules, &st.config);
+            let changed = pv != st.kw_preview;
+            st.kw_preview = pv;
+            changed
+        }
+        Tab::Blacklist => {
+            let mut rules = st.base_rules.clone();
+            st.config.apply(&mut rules);
+            let ids = crate::win::process::elevated_apps(&rules);
+            let changed = ids != st.elevated;
+            st.elevated = ids;
+            changed
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn kw_preview(rules: &Rules, config: &Config) -> Option<KwPreview> {
+    let table = crate::win::process::process_table();
+    window::top_windows().into_iter().find_map(|h| {
+        if !win::visible(h) || win::cloaked(h) || !window::is_browser_main(h) {
+            return None;
+        }
+        let (_, exe) = table.get(&win::window_pid(h))?;
+        if !rules.is_browser(exe) {
+            return None;
+        }
+        let title = win::title(h);
+        let hide = config.hide_all_browsers || rules::title_matches(&config.keywords, &title);
+        Some(KwPreview { title, hide })
+    })
 }
 
 fn make_edit_font(dpi: f32) -> HFONT {
@@ -349,7 +406,10 @@ fn build(snap: Snapshot, config: Config, base_rules: Rules) -> Result<State> {
         kw_edit_rect: None,
         edit_shown: false,
         blacklist_err: None,
-        recording: None,
+        add_open: false,
+        kw_preview: None,
+        elevated: Vec::new(),
+        recording: false,
         hotkey_err: None,
         licenses_open: false,
     })
@@ -426,7 +486,6 @@ fn sync_edit_window(edit: HWND, rect: Option<R>, dpi: f32, focus: bool) {
 
 fn render(st: &mut State) -> (Option<R>, bool) {
     let now = win::now_ms();
-    let hk_err = st.hotkey_err.as_ref().map(|(s, m)| (*s, m.as_str()));
     let mut v = View {
         tab: st.tab,
         snap: &st.snap,
@@ -437,9 +496,12 @@ fn render(st: &mut State) -> (Option<R>, bool) {
         scroll: &mut st.scroll,
         hover: st.hover.clone(),
         kw_editing: st.kw_editing,
+        add_open: st.add_open,
         blacklist_err: st.blacklist_err.as_deref(),
+        kw_preview: st.kw_preview.as_ref(),
+        elevated: &st.elevated,
         recording: st.recording,
-        hotkey_err: hk_err,
+        hotkey_err: st.hotkey_err.as_deref(),
         licenses_open: st.licenses_open,
         mica: st.mica,
         now,
@@ -469,13 +531,23 @@ fn dip(px: i32, dpi: f32) -> f32 {
 enum Action {
     Close,
     Invalidate,
-    ApplyDpi { rect: RECT, dpi: f32, mica: bool, edit: HWND, new_font: HFONT, old_font: HFONT },
+    ApplyDpi {
+        rect: RECT,
+        dpi: f32,
+        mica: bool,
+        edit: HWND,
+        new_font: HFONT,
+        old_font: HFONT,
+    },
     ClearEdit(HWND),
-    PickApp(HWND),
+    PickExe(HWND),
+    OpenPicker(HWND, Purpose, Rules),
     ShowEdit(HWND, Option<R>, f32, bool),
     SuspendHotkeys,
     ResumeHotkeys,
-    ApplyHotkey(HotkeySlot, String),
+    ApplyHotkey(String),
+    /// 切到 / 离开网页关键词页：开关预览定时器
+    Preview(bool),
     OpenUrl(&'static str),
     CommitConfig(Config),
 }
@@ -530,6 +602,12 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             WM_TIMER if wp.0 == TIMER_ANIM => {
                 actions.push(Action::Invalidate);
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == TIMER_PREVIEW => {
+                if refresh_live(st) {
+                    actions.push(Action::Invalidate);
+                }
                 Some(LRESULT(0))
             }
             WM_SIZE => {
@@ -641,15 +719,15 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 Some(LRESULT(0))
             }
             WM_ACTIVATE => {
-                if (wp.0 & 0xFFFF) == WA_INACTIVE as usize && st.recording.take().is_some() {
+                if (wp.0 & 0xFFFF) == WA_INACTIVE as usize && std::mem::take(&mut st.recording) {
                     actions.push(Action::ResumeHotkeys);
                     actions.push(Action::Invalidate);
                 }
                 Some(LRESULT(0))
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                if let Some(slot) = st.recording {
-                    on_record_key(st, slot, wp.0 as u32, &mut actions);
+                if st.recording {
+                    on_record_key(st, wp.0 as u32, &mut actions);
                     return Some(LRESULT(0));
                 }
                 if wp.0 == VK_ESCAPE.0 as usize && st.kw_editing {
@@ -721,10 +799,18 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 let _ = SetWindowTextW(edit, w!(""));
             },
             Action::ShowEdit(edit, rect, dpi, focus) => sync_edit_window(edit, rect, dpi, focus),
-            Action::PickApp(owner) => pick_and_add_app(owner),
+            Action::PickExe(owner) => pick_and_add_app(owner),
+            Action::OpenPicker(owner, purpose, rules) => picker::open(owner, purpose, &rules),
             Action::SuspendHotkeys => super::suspend_hotkeys(),
             Action::ResumeHotkeys => super::resume_hotkeys(),
-            Action::ApplyHotkey(slot, combo) => apply_recorded_hotkey(slot, &combo),
+            Action::ApplyHotkey(combo) => apply_recorded_hotkey(&combo),
+            Action::Preview(on) => unsafe {
+                if on {
+                    SetTimer(Some(hwnd), TIMER_PREVIEW, 1000, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_PREVIEW);
+                }
+            },
             Action::OpenUrl(url) => app_info::open_url(url),
             Action::CommitConfig(cfg) => super::commit_config(cfg),
         }
@@ -732,10 +818,19 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     res
 }
 
+fn commit(st: &State, actions: &mut Vec<Action>) {
+    actions.push(Action::CommitConfig(st.config.clone()));
+    actions.push(Action::Invalidate);
+}
+
 fn on_click(st: &mut State, target: HitTarget, actions: &mut Vec<Action>) {
-    // 切换操作时若之前在录制热键，先退出录制并恢复热键
-    if !matches!(target, HitTarget::RecordHotkey(_)) && st.recording.take().is_some() {
+    // 切换操作时若之前在录制老板键，先退出录制并恢复
+    if target != HitTarget::RecordHotkey && std::mem::take(&mut st.recording) {
         actions.push(Action::ResumeHotkeys);
+    }
+    if !matches!(target, HitTarget::AddApp | HitTarget::AddFromWindows | HitTarget::AddExe) && st.add_open {
+        st.add_open = false;
+        actions.push(Action::Invalidate);
     }
     match target {
         HitTarget::Close => actions.push(Action::Close),
@@ -750,91 +845,86 @@ fn on_click(st: &mut State, target: HitTarget, actions: &mut Vec<Action>) {
                     st.edit_shown = false;
                     actions.push(Action::ShowEdit(st.edit_hwnd, None, st.dpi, false));
                 }
+                refresh_live(st);
+                actions.push(Action::Preview(matches!(tab, Tab::Keywords | Tab::Blacklist)));
                 actions.push(Action::Invalidate);
             }
         }
         HitTarget::FeatIcons => {
             st.config.features.hide_desktop_icons = !st.config.features.hide_desktop_icons;
-            actions.push(Action::CommitConfig(st.config.clone()));
-            actions.push(Action::Invalidate);
+            commit(st, actions);
         }
         HitTarget::FeatNotif => {
             st.config.features.mute_notifications = !st.config.features.mute_notifications;
-            actions.push(Action::CommitConfig(st.config.clone()));
-            actions.push(Action::Invalidate);
+            commit(st, actions);
         }
         HitTarget::FeatAudio => {
             st.config.features.mute_apps = !st.config.features.mute_apps;
-            actions.push(Action::CommitConfig(st.config.clone()));
-            actions.push(Action::Invalidate);
-        }
-        HitTarget::FeatReport => {
-            st.config.features.post_meeting_report = !st.config.features.post_meeting_report;
-            actions.push(Action::CommitConfig(st.config.clone()));
-            actions.push(Action::Invalidate);
-        }
-        HitTarget::FeatWhole => {
-            st.config.features.whole_screen_tip = !st.config.features.whole_screen_tip;
-            actions.push(Action::CommitConfig(st.config.clone()));
-            actions.push(Action::Invalidate);
+            commit(st, actions);
         }
         HitTarget::Autostart => {
             st.config.autostart = !st.config.autostart;
-            actions.push(Action::CommitConfig(st.config.clone()));
-            actions.push(Action::Invalidate);
+            commit(st, actions);
         }
-        HitTarget::PopupMonitor(m) => {
-            if st.config.popups.monitor != m {
-                st.config.popups.monitor = m;
-                actions.push(Action::CommitConfig(st.config.clone()));
-                actions.push(Action::Invalidate);
-            }
-        }
-        HitTarget::ToastSeconds(s) => {
-            if st.config.popups.toast_seconds != s {
-                st.config.popups.toast_seconds = s;
-                actions.push(Action::CommitConfig(st.config.clone()));
-                actions.push(Action::Invalidate);
-            }
-        }
-        HitTarget::ReportSeconds(s) => {
-            if st.config.popups.report_seconds != s {
-                st.config.popups.report_seconds = s;
-                actions.push(Action::CommitConfig(st.config.clone()));
-                actions.push(Action::Invalidate);
-            }
-        }
+        HitTarget::SwitchTo => actions.push(Action::OpenPicker(st.hwnd, Purpose::SwitchTo, st.base_rules.clone())),
         HitTarget::ToggleBuiltin(id) => {
             let def = st.base_rules.protected_apps.iter().find(|a| a.id == id).is_none_or(|a| a.enabled);
             let cur = st.config.blacklist.get(&id).copied().unwrap_or(def);
             st.config.blacklist.insert(id, !cur);
-            actions.push(Action::CommitConfig(st.config.clone()));
-            actions.push(Action::Invalidate);
+            commit(st, actions);
+        }
+        HitTarget::FamilyBuiltin(id) => {
+            if let Some(cur) =
+                st.base_rules.protected_apps.iter().find(|a| a.id == id).and_then(|a| st.config.builtin_family(a))
+            {
+                st.config.family.insert(id, !cur);
+                commit(st, actions);
+            }
         }
         HitTarget::ToggleCustom(idx) => {
             if let Some(a) = st.config.custom_apps.get_mut(idx) {
                 a.enabled = !a.enabled;
-                actions.push(Action::CommitConfig(st.config.clone()));
-                actions.push(Action::Invalidate);
+                commit(st, actions);
+            }
+        }
+        HitTarget::FamilyCustom(idx) => {
+            if let Some(a) = st.config.custom_apps.get_mut(idx) {
+                a.family = !a.family;
+                commit(st, actions);
             }
         }
         HitTarget::RemoveCustom(idx) => {
             if idx < st.config.custom_apps.len() {
                 st.config.custom_apps.remove(idx);
                 st.blacklist_err = None;
-                actions.push(Action::CommitConfig(st.config.clone()));
-                actions.push(Action::Invalidate);
+                commit(st, actions);
             }
         }
         HitTarget::AddApp => {
             st.blacklist_err = None;
-            actions.push(Action::PickApp(st.hwnd));
+            st.add_open = true;
+            actions.push(Action::Invalidate);
+        }
+        HitTarget::AddFromWindows => {
+            st.add_open = false;
+            actions.push(Action::Invalidate);
+            actions.push(Action::OpenPicker(st.hwnd, Purpose::AddApp, st.base_rules.clone()));
+        }
+        HitTarget::AddExe => {
+            st.add_open = false;
+            actions.push(Action::Invalidate);
+            actions.push(Action::PickExe(st.hwnd));
+        }
+        HitTarget::HideAllBrowsers => {
+            st.config.hide_all_browsers = !st.config.hide_all_browsers;
+            st.kw_preview = kw_preview(&st.base_rules, &st.config);
+            commit(st, actions);
         }
         HitTarget::RemoveKeyword(idx) => {
             if idx < st.config.keywords.len() {
                 st.config.keywords.remove(idx);
-                actions.push(Action::CommitConfig(st.config.clone()));
-                actions.push(Action::Invalidate);
+                st.kw_preview = kw_preview(&st.base_rules, &st.config);
+                commit(st, actions);
             }
         }
         HitTarget::StartKeywordInput => {
@@ -845,25 +935,20 @@ fn on_click(st: &mut State, target: HitTarget, actions: &mut Vec<Action>) {
             actions.push(Action::ClearEdit(st.edit_hwnd));
             actions.push(Action::ShowEdit(st.edit_hwnd, rect, st.dpi, true));
         }
-        HitTarget::RecordHotkey(slot) => {
+        HitTarget::RecordHotkey => {
             st.hotkey_err = None;
-            if st.recording == Some(slot) {
-                st.recording = None;
-                actions.push(Action::ResumeHotkeys);
-            } else {
-                let was_none = st.recording.is_none();
-                st.recording = Some(slot);
-                if was_none {
-                    actions.push(Action::SuspendHotkeys);
-                }
-            }
+            st.recording = !st.recording;
+            actions.push(if st.recording { Action::SuspendHotkeys } else { Action::ResumeHotkeys });
             actions.push(Action::Invalidate);
+        }
+        HitTarget::ShareAuto => {
+            st.config.triggers.share_auto = !st.config.triggers.share_auto;
+            commit(st, actions);
         }
         HitTarget::ToggleMeeting(id) => {
             let cur = st.config.meeting_enabled(&id);
             st.config.meeting_apps.insert(id, !cur);
-            actions.push(Action::CommitConfig(st.config.clone()));
-            actions.push(Action::Invalidate);
+            commit(st, actions);
         }
         HitTarget::CheckUpdate => actions.push(Action::OpenUrl(RELEASE_URL)),
         HitTarget::Feedback => actions.push(Action::OpenUrl(ISSUES_URL)),
@@ -886,9 +971,9 @@ fn is_valid_hotkey_vk(vk: u32) -> bool {
     matches!(vk, 0x30..=0x39 | 0x41..=0x5A | 0x70..=0x87)
 }
 
-fn on_record_key(st: &mut State, slot: HotkeySlot, vk: u32, actions: &mut Vec<Action>) {
+fn on_record_key(st: &mut State, vk: u32, actions: &mut Vec<Action>) {
     if vk == VK_ESCAPE.0 as u32 {
-        st.recording = None;
+        st.recording = false;
         actions.push(Action::ResumeHotkeys);
         actions.push(Action::Invalidate);
         return;
@@ -901,39 +986,25 @@ fn on_record_key(st: &mut State, slot: HotkeySlot, vk: u32, actions: &mut Vec<Ac
     let shift = key_down(VK_SHIFT.0);
     let win_k = key_down(VK_LWIN.0) || key_down(VK_RWIN.0);
     if !(ctrl || alt || shift || win_k) || !is_valid_hotkey_vk(vk) {
-        st.hotkey_err = Some((slot, "请至少按一个修饰键（Ctrl/Alt/Shift/Win）加字母、数字或 F1–F24".into()));
+        st.hotkey_err = Some("请至少按一个修饰键（Ctrl/Alt/Shift/Win）加字母、数字或 F1–F24".into());
         actions.push(Action::Invalidate);
         return;
     }
     let combo = Hotkey { ctrl, alt, shift, win: win_k, vk }.format();
-    let other = match slot {
-        HotkeySlot::Clear => &st.config.hotkeys.pause,
-        HotkeySlot::Pause => &st.config.hotkeys.toggle_clear,
-    };
-    if Hotkey::parse(other).map(|k| k.format()) == Some(combo.clone()) {
-        st.recording = None;
-        st.hotkey_err = Some((slot, "和另一项热键重复了".into()));
-        actions.push(Action::ResumeHotkeys);
-        actions.push(Action::Invalidate);
-        return;
-    }
-    st.recording = None;
-    actions.push(Action::ApplyHotkey(slot, combo));
+    st.recording = false;
+    actions.push(Action::ApplyHotkey(combo));
 }
 
-fn apply_recorded_hotkey(slot: HotkeySlot, combo: &str) {
-    let ok = super::try_apply_hotkey(slot, combo);
+fn apply_recorded_hotkey(combo: &str) {
+    let ok = super::try_apply_hotkey(combo);
     let hwnd = STATE.with(|s| {
         let Ok(mut b) = s.try_borrow_mut() else { return None };
         let st = b.as_mut()?;
         if ok {
-            match slot {
-                HotkeySlot::Clear => st.config.hotkeys.toggle_clear = combo.to_string(),
-                HotkeySlot::Pause => st.config.hotkeys.pause = combo.to_string(),
-            }
+            st.config.hotkeys.toggle_clear = combo.to_string();
             st.hotkey_err = None;
         } else {
-            st.hotkey_err = Some((slot, "被别的程序占用了".into()));
+            st.hotkey_err = Some("被别的程序占用了，还用原来的".into());
         }
         Some((st.hwnd, ok.then(|| st.config.clone())))
     });
@@ -950,28 +1021,33 @@ fn apply_recorded_hotkey(slot: HotkeySlot, combo: &str) {
 fn pick_and_add_app(owner: HWND) {
     let Some(path) = app_info::pick_exe(owner) else { return };
     let Some(exe) = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else { return };
-    let display_name = app_info::exe_display_name(&path);
-    let full_path = path.to_string_lossy().to_string();
+    let name = app_info::exe_display_name(&path);
+    add_app(exe, path.to_string_lossy().to_string(), name);
+}
 
+/// 把程序加进隐藏名单（默认勾上「整套」）。会议软件、已经在名单里的拒绝，在页面上写明原因。
+fn add_app(exe: String, full_path: String, display_name: String) {
     let result = STATE.with(|s| {
         let Ok(mut b) = s.try_borrow_mut() else { return None };
         let st = b.as_mut()?;
         if st.base_rules.meeting_app_of(&exe).is_some() {
-            st.blacklist_err = Some(format!("「{display_name}」是会议软件，不能加入黑名单"));
+            st.blacklist_err = Some(format!("「{display_name}」是会议软件，不能加入隐藏名单"));
             return Some((st.hwnd, None));
         }
         let exists_builtin =
             st.base_rules.protected_apps.iter().any(|a| a.exe.iter().any(|e| e.eq_ignore_ascii_case(&exe)));
         let exists_custom = st.config.custom_apps.iter().any(|c| c.exe.eq_ignore_ascii_case(&exe));
         if exists_builtin || exists_custom {
-            st.blacklist_err = Some(format!("「{exe}」已经在黑名单里了"));
+            st.blacklist_err = Some(format!("「{exe}」已经在隐藏名单里了"));
             return Some((st.hwnd, None));
         }
         let exe_low = exe.to_ascii_lowercase();
-        CUSTOM_PATHS.with(|m| m.borrow_mut().insert(exe_low.clone(), full_path.clone()));
-        let icon = st.gfx.exe_icon(&full_path, (32.0 * st.dpi / 96.0).round() as u32);
-        st.app_icons.insert(format!("custom:{exe_low}"), icon);
-        st.config.custom_apps.push(CustomApp { name: display_name, exe, enabled: true });
+        if !full_path.is_empty() {
+            CUSTOM_PATHS.with(|m| m.borrow_mut().insert(exe_low.clone(), full_path.clone()));
+            let icon = st.gfx.exe_icon(&full_path, (32.0 * st.dpi / 96.0).round() as u32);
+            st.app_icons.insert(format!("custom:{exe_low}"), icon);
+        }
+        st.config.custom_apps.push(CustomApp { name: display_name, exe, enabled: true, path: full_path, family: true });
         st.blacklist_err = None;
         Some((st.hwnd, Some(st.config.clone())))
     });
@@ -982,6 +1058,48 @@ fn pick_and_add_app(owner: HWND) {
         }
         unsafe {
             let _ = InvalidateRect(Some(h), None, false);
+        }
+    }
+}
+
+/// 窗口选择框选好了。item 为 None：「清场后切到」选了「不切」。
+pub(super) fn on_picked(purpose: Purpose, item: Option<picker::Item>) {
+    match purpose {
+        Purpose::AddApp => {
+            if let Some(it) = item {
+                let name = if it.path.is_empty() {
+                    it.exe.trim_end_matches(".exe").trim_end_matches(".EXE").to_string()
+                } else {
+                    app_info::exe_display_name(std::path::Path::new(&it.path))
+                };
+                add_app(it.exe, it.path, name);
+            }
+        }
+        Purpose::SwitchTo => {
+            let out = STATE.with(|s| {
+                let Ok(mut b) = s.try_borrow_mut() else { return None };
+                let st = b.as_mut()?;
+                st.config.switch_to = item.map(|it| {
+                    let name = if it.path.is_empty() {
+                        it.exe.clone()
+                    } else {
+                        app_info::exe_display_name(std::path::Path::new(&it.path))
+                    };
+                    let key = format!("switch:{}", it.exe.to_ascii_lowercase());
+                    let icon = (!it.path.is_empty())
+                        .then(|| st.gfx.exe_icon(&it.path, (32.0 * st.dpi / 96.0).round() as u32))
+                        .flatten();
+                    st.app_icons.insert(key, icon);
+                    SwitchTo { name, exe: it.exe, path: it.path }
+                });
+                Some((st.hwnd, st.config.clone()))
+            });
+            if let Some((h, cfg)) = out {
+                super::commit_config(cfg);
+                unsafe {
+                    let _ = InvalidateRect(Some(h), None, false);
+                }
+            }
         }
     }
 }
