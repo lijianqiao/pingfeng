@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::window::{capture, hide, is_system_toast, is_tool_window, matches_popup};
 use crate::core::{Event, Shared};
 use crate::store::journal::WindowKind;
+use crate::store::rules::Rules;
 use crate::win::{self, process::ProcInfo};
 
 #[derive(Default)]
@@ -46,6 +47,7 @@ impl FastGuard {
     pub fn on_event(
         &mut self,
         shared: &Shared,
+        rules: &Rules,
         event: u32,
         hwnd: HWND,
         info: Option<&ProcInfo>,
@@ -66,19 +68,19 @@ impl FastGuard {
         let info = info?;
         let appear = event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_UNCLOAKED;
         let popups = shared.hide_popups();
-        if appear && popups && is_system_toast(&shared.rules, hwnd, &info.exe) {
+        if appear && popups && is_system_toast(rules, hwnd, &info.exe) {
             let rec = capture(hwnd, win::window_pid(hwnd), &info.exe, WindowKind::Toast);
             hide(hwnd);
             return Some(Event::FastHidden { rec, latency_ms: win::tick32().wrapping_sub(event_time) });
         }
         if info.is_target() {
-            return self.on_target(shared, event, hwnd, raw, info, event_time);
+            return self.on_target(shared, rules, event, hwnd, info, event_time);
         }
         if let Some(app) = &info.meeting
             && event == EVENT_OBJECT_SHOW
             && popups
         {
-            return meeting_popup(shared, hwnd, app, info, event_time);
+            return meeting_popup(rules, hwnd, app, info, event_time);
         }
         None
     }
@@ -86,12 +88,13 @@ impl FastGuard {
     fn on_target(
         &mut self,
         shared: &Shared,
+        rules: &Rules,
         event: u32,
         hwnd: HWND,
-        raw: u64,
         info: &ProcInfo,
         event_time: u32,
     ) -> Option<Event> {
+        let raw = win::raw_of(hwnd);
         let pid = win::window_pid(hwnd);
         if event == EVENT_SYSTEM_MINIMIZESTART {
             if !self.released.remove(&raw) {
@@ -115,7 +118,7 @@ impl FastGuard {
         let click = shared.last_shell_click.load(Ordering::Acquire);
         let since = event_time.wrapping_sub(click);
         let strict = shared.strict.load(Ordering::Acquire);
-        if !tool && !strict && click != 0 && since <= shared.rules.timing.intent_ms {
+        if !tool && !strict && click != 0 && since <= rules.timing.intent_ms {
             self.released.insert(raw);
             return Some(Event::Released { hwnd: raw, exe: info.exe.clone(), since_click_ms: since });
         }
@@ -127,8 +130,8 @@ impl FastGuard {
     }
 }
 
-fn meeting_popup(shared: &Shared, hwnd: HWND, app: &str, info: &ProcInfo, event_time: u32) -> Option<Event> {
-    let rules = shared.rules.meeting_apps.iter().find(|a| a.id == app)?;
+fn meeting_popup(rules: &Rules, hwnd: HWND, app: &str, info: &ProcInfo, event_time: u32) -> Option<Event> {
+    let rules = rules.meeting_apps.iter().find(|a| a.id == app)?;
     if rules.popups.is_empty() {
         return None;
     }

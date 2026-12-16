@@ -117,6 +117,23 @@ pub fn pending_from_text(text: &str) -> Pending {
     out
 }
 
+/// 解析日志文本，取出所有 Window/Audio 记录（忽略已恢复标记）。
+/// 用于对已归档的 .done 日志做「窗口找回」：同一个 hwnd / key 只保留第一次记录。
+pub fn all_records_from_text(text: &str) -> Pending {
+    let mut out = Pending::default();
+    let mut seen_w = HashSet::new();
+    let mut seen_a = HashSet::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        match serde_json::from_str::<Entry>(line) {
+            Ok(Entry::Window(w)) if seen_w.insert(w.hwnd) => out.windows.push(w),
+            Ok(Entry::Audio(a)) if seen_a.insert(a.key.clone()) => out.audio.push(a),
+            Ok(_) => {}
+            Err(_) => out.bad_lines += 1,
+        }
+    }
+    out
+}
+
 pub struct Journal {
     path: PathBuf,
     file: File,
@@ -131,7 +148,6 @@ impl Journal {
         Ok(Journal { path: path.to_path_buf(), file })
     }
 
-    #[allow(dead_code)] // 目前只有单测用
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -144,7 +160,6 @@ impl Journal {
         self.file.flush()
     }
 
-    #[allow(dead_code)] // 目前只有单测用
     pub fn read_pending(&self) -> io::Result<Pending> {
         read_pending(&self.path)
     }
@@ -190,6 +205,34 @@ pub fn read_pending(path: &Path) -> io::Result<Pending> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Pending::default()),
         Err(e) => Err(e),
     }
+}
+
+/// 读出一份归档日志里的所有窗口和声音记录（忽略 Restored 标记）。
+pub fn read_all_records(path: &Path) -> io::Result<Pending> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Ok(all_records_from_text(&t)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Pending::default()),
+        Err(e) => Err(e),
+    }
+}
+
+/// 找同目录下最近一份归档的 recovery.*.done。
+pub fn latest_done(journal_path: &Path) -> io::Result<Option<PathBuf>> {
+    let dir = journal_path.parent().unwrap_or(Path::new("."));
+    let mut done: Vec<PathBuf> = match std::fs::read_dir(dir) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("recovery.") && n.ends_with(".done"))
+            })
+            .collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    done.sort();
+    Ok(done.pop())
 }
 
 #[cfg(test)]
@@ -267,6 +310,24 @@ mod tests {
         // 归档内容就是当时的日志
         let last = read_pending(&dir.join("recovery.20261215-000003-000.done")).unwrap();
         assert_eq!(last.windows[0].hwnd, 3);
+        assert_eq!(latest_done(&path).unwrap(), Some(dir.join("recovery.20261215-000003-000.done")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_records_ignores_restored_marks() {
+        let a = AudioRecord { key: "dev|s1".into(), pid: 42, exe: "Weixin.exe".into(), prev_mute: false };
+        let lines = [
+            Entry::Window(w(1, 10)),
+            Entry::Audio(a.clone()),
+            Entry::RestoredWindow { hwnd: 1 },
+            Entry::RestoredAudio { key: "dev|s1".into() },
+            Entry::Window(w(1, 99)),
+        ];
+        let text: String = lines.iter().map(|e| serde_json::to_string(e).unwrap() + "\n").collect();
+        assert!(pending_from_text(&text).is_empty());
+        let all = all_records_from_text(&text);
+        assert_eq!(all.windows, vec![w(1, 10)]);
+        assert_eq!(all.audio, vec![a]);
     }
 }

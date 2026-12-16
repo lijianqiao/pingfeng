@@ -82,6 +82,12 @@ impl Classifier {
         Classifier { rules, cache: HashMap::new() }
     }
 
+    /// 规则更新时替换规则并清空缓存。
+    pub fn set_rules(&mut self, rules: Arc<Rules>) {
+        self.rules = rules;
+        self.cache.clear();
+    }
+
     /// pid 会被系统复用，每轮保护开始时清一次。
     pub fn clear(&mut self) {
         self.cache.clear();

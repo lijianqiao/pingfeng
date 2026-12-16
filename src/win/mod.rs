@@ -1,5 +1,6 @@
 //! Win32 小工具：窗口信息、进程识别、单实例锁、时钟。从验证程序的 lib.rs 整理而来。
 
+pub mod app_info;
 pub mod autostart;
 pub mod instance;
 pub mod process;

@@ -225,6 +225,7 @@ impl Rules {
         self.never_mute.iter().any(|e| e.eq_ignore_ascii_case(exe)) || self.meeting_app_of(exe).is_some()
     }
 
+    #[allow(dead_code)] // 目前只有单测用
     pub fn is_shell_class(&self, class: &str) -> bool {
         self.shell_classes.iter().any(|c| class_matches(c, class))
     }

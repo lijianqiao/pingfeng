@@ -203,6 +203,7 @@ struct Round {
 
 struct Muter {
     shared: Arc<Shared>,
+    rules_gen: u64,
     classifier: Classifier,
     journal: Option<Journal>,
     round: Round,
@@ -231,11 +232,21 @@ impl Muter {
         }
     }
 
+    /// 黑名单更新时同步最新规则并清进程缓存。
+    fn sync_rules(&mut self) {
+        let g = self.shared.rules_gen();
+        if g != self.rules_gen {
+            self.rules_gen = g;
+            self.classifier.set_rules(self.shared.rules());
+        }
+    }
+
     fn mute_new(&mut self) {
         // 托盘「声音」关着：不静音新会话（已经静音的照常在结束时恢复）
         if !self.shared.mute_apps() {
             return;
         }
+        self.sync_rules();
         let sessions = scan();
         let pids: Vec<u32> = sessions.iter().map(|s| s.pid).collect();
         let infos = self.classifier.get_many(&pids);
@@ -249,6 +260,7 @@ impl Muter {
         if !self.active || !self.shared.mute_apps() || n.session.pid == 0 {
             return;
         }
+        self.sync_rules();
         let info = self.classifier.get(n.session.pid);
         self.consider(&n.session, &info, Some(n.at));
         self.report_muted(false);
@@ -302,6 +314,35 @@ impl Muter {
         }
     }
 
+    /// 手动清场中黑名单改了：已不在名单里的程序取消静音（只动本轮静音的），新进名单的当场补静音。
+    fn apply_rules(&mut self) {
+        self.sync_rules();
+        self.classifier.clear();
+        for s in scan() {
+            let Some((prev, exe)) = self.round.touched.get(&s.key).cloned() else { continue };
+            if self.classifier.get(s.pid).is_target() {
+                continue;
+            }
+            self.round.touched.remove(&s.key);
+            self.round.overridden.remove(&s.key);
+            if prev {
+                continue;
+            }
+            if set_mute(&s, false) {
+                tracing::info!("黑名单去掉了 {exe}，已取消静音（pid {}）", s.pid);
+            } else {
+                tracing::warn!("取消静音失败 {exe}（pid {}）", s.pid);
+            }
+            if let Some(j) = self.journal.as_mut()
+                && let Err(e) = j.append(&Entry::RestoredAudio { key: s.key.clone() })
+            {
+                tracing::warn!("写恢复日志失败：{e}");
+            }
+        }
+        self.mute_new();
+        self.report_muted(false);
+    }
+
     /// 取消本轮静音过的会话，返回取消了几路。
     fn unmute_all(&mut self) -> usize {
         let round = std::mem::take(&mut self.round);
@@ -330,7 +371,7 @@ impl Muter {
     }
 
     fn run(&mut self, rx: Receiver<AudioCmd>, new_rx: Receiver<NewSession>) {
-        let rescan = Duration::from_millis(self.shared.rules.timing.audio_rescan_ms.max(100));
+        let rescan = Duration::from_millis(self.shared.rules().timing.audio_rescan_ms.max(100));
         // 不在保护时也挂着通知（新会话直接丢掉），开始保护时再按当时的设备重挂一次
         self.watch.refresh(&self.new_tx);
         loop {
@@ -356,6 +397,7 @@ impl Muter {
                 Some(Some(AudioCmd::Mute)) => {
                     if !self.active {
                         self.active = true;
+                        self.sync_rules();
                         self.classifier.clear();
                         // 先把所有进程分类好，新会话来时不用再拍进程快照，静音更快
                         self.classifier.prime();
@@ -364,6 +406,11 @@ impl Muter {
                     }
                     // 每次开始保护都回一次（core 等它出「已清场」提示）
                     self.report_muted(true);
+                }
+                Some(Some(AudioCmd::Rules)) => {
+                    if self.active {
+                        self.apply_rules();
+                    }
                 }
                 Some(Some(AudioCmd::Unmute)) => {
                     let unmuted = if self.active { self.unmute_all() } else { 0 };
@@ -403,6 +450,7 @@ pub fn spawn(
                         let _ = tx.send(Event::AudioRestored { unmuted: 0 });
                     }
                     AudioCmd::Quit => break,
+                    AudioCmd::Rules => {}
                     AudioCmd::Mute => {
                         let _ = tx.send(Event::AudioMuted { programs: Vec::new() });
                     }
@@ -415,7 +463,8 @@ pub fn spawn(
             .ok();
         let (new_tx, new_rx) = crossbeam_channel::unbounded();
         let mut m = Muter {
-            classifier: Classifier::new(shared.rules.clone()),
+            rules_gen: shared.rules_gen(),
+            classifier: Classifier::new(shared.rules()),
             shared,
             journal,
             round: Round::default(),

@@ -4,8 +4,8 @@ pub mod machine;
 #[cfg(windows)]
 pub mod runtime;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use crate::store::config::Config;
 use crate::store::journal::WindowRecord;
@@ -26,12 +26,17 @@ pub struct Shared {
     pub mute_apps: AtomicBool,
     /// 严格模式：共享中任何情况都不放行
     pub strict: AtomicBool,
-    /// 只读规则快照
-    pub rules: Arc<Rules>,
+    /// 规则快照（黑名单改动时由 core 替换；热路径靠 rules_gen 判断是否需要克隆新 Arc）
+    rules: RwLock<Arc<Rules>>,
+    /// 规则代次号：每次黑名单更新加一，钩子和音频线程据此刷新本地缓存
+    pub rules_gen: AtomicU64,
+    /// 任务栏/托盘类名（启动时定好，意图线程低级鼠标钩子无锁读取）
+    shell_classes: Vec<String>,
 }
 
 impl Shared {
     pub fn new(rules: Rules, config: &Config) -> Arc<Shared> {
+        let shell_classes = rules.shell_classes.clone();
         let s = Arc::new(Shared {
             guard_active: AtomicBool::new(false),
             generation: AtomicU64::new(0),
@@ -39,10 +44,30 @@ impl Shared {
             hide_popups: AtomicBool::new(true),
             mute_apps: AtomicBool::new(true),
             strict: AtomicBool::new(false),
-            rules: Arc::new(rules),
+            rules: RwLock::new(Arc::new(rules)),
+            rules_gen: AtomicU64::new(0),
+            shell_classes,
         });
         s.apply_config(config);
         s
+    }
+
+    pub fn rules(&self) -> Arc<Rules> {
+        self.rules.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn rules_gen(&self) -> u64 {
+        self.rules_gen.load(Ordering::Acquire)
+    }
+
+    /// core 线程替换规则快照，并递增代次号让钩子/音频线程刷新本地缓存。
+    pub fn set_rules(&self, rules: Rules) {
+        *self.rules.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
+        self.rules_gen.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn is_shell_class(&self, class: &str) -> bool {
+        self.shell_classes.iter().any(|c| crate::store::rules::class_matches(c, class))
     }
 
     /// 配置里能立即生效的开关（只有 core 线程在启动后调用）。
@@ -82,6 +107,8 @@ pub enum Event {
     AudioMuted { programs: Vec<String> },
     /// 界面改了配置（core 负责存盘、生效）
     Config(Box<Config>),
+    /// 托盘右键菜单「窗口找回」
+    Recover,
     /// 退出：恢复全部后结束
     Quit,
 }
@@ -169,5 +196,32 @@ pub const WM_CORE: u32 = 0x8000 + 1;
 pub enum AudioCmd {
     Mute,
     Unmute,
+    /// 手动清场中黑名单改了：按新规则当场补静音、取消已不在名单里的程序的静音
+    Rules,
     Quit,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_rules_hot_reload_bumps_generation() {
+        let cfg = Config::default();
+        let mut base = Rules::builtin();
+        cfg.apply(&mut base);
+        let shared = Shared::new(base.clone(), &cfg);
+        assert_eq!(shared.rules_gen(), 0);
+        assert!(shared.rules().protected_app_of("QQ.exe").is_some());
+
+        let mut next_cfg = cfg.clone();
+        next_cfg.blacklist.insert("qq".into(), false);
+        let mut updated = Rules::builtin();
+        next_cfg.apply(&mut updated);
+        shared.set_rules(updated);
+
+        assert_eq!(shared.rules_gen(), 1);
+        assert!(shared.rules().protected_app_of("QQ.exe").is_none());
+        assert!(shared.rules().protected_app_of("Weixin.exe").is_some());
+    }
 }

@@ -24,8 +24,10 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use super::machine::{Input, Machine, Mode, Output};
 use super::{AudioCmd, BlockedApp, Event, Report, Shared, Snapshot, UiMsg, WM_CORE};
 use crate::guard::window::{self, RestoreResult};
+use crate::muter;
 use crate::store::config::{Config, Hotkey};
-use crate::store::journal::{Entry, Journal, KEEP_DONE, WindowKind, WindowRecord};
+use crate::store::journal::{self, Entry, Journal, KEEP_DONE, WindowKind, WindowRecord};
+use crate::store::rules::Rules;
 use crate::win::{self, process::Classifier};
 
 /// 往界面线程发消息：先放进 channel，再 PostMessage 叫醒界面的隐藏窗口。
@@ -98,6 +100,10 @@ pub struct Runtime {
     /// 已让音频线程取消静音，还没收到回执
     audio_pending: bool,
     stats: Stats,
+    /// 启动时读到的基础规则（内置或本地 rules.json，用来套 config 重新生成规则）
+    base_rules: Rules,
+    /// 共享保护期间改了黑名单：本轮不动，等 release 之后再换新规则
+    pending_rules: bool,
     config: Config,
     config_path: PathBuf,
     ui: UiLink,
@@ -116,19 +122,23 @@ impl Runtime {
     /// 打不开恢复日志就不启动：没有日志不能动别人的窗口。
     pub fn new(
         shared: Arc<Shared>,
+        base_rules: Rules,
         audio: Sender<AudioCmd>,
         journal_path: &Path,
         config: Config,
         config_path: PathBuf,
         ui: UiLink,
     ) -> std::io::Result<Runtime> {
-        let mut machine = Machine::new(shared.rules.timing.clone());
-        machine.handle(Input::SetDisabledMeetings(config.disabled_meetings(&shared.rules)), win::now_ms());
+        let rules = shared.rules();
+        let mut machine = Machine::new(rules.timing.clone());
+        machine.handle(Input::SetDisabledMeetings(config.disabled_meetings(&rules)), win::now_ms());
         Ok(Runtime {
             machine,
             journal: Journal::open(journal_path)?,
-            classifier: Classifier::new(shared.rules.clone()),
+            classifier: Classifier::new(rules),
             shared,
+            base_rules,
+            pending_rules: false,
             audio,
             hidden: Vec::new(),
             released: HashSet::new(),
@@ -206,6 +216,7 @@ impl Runtime {
                 }
             }
             Event::Config(c) => self.set_config(*c),
+            Event::Recover => self.recover(),
             Event::Quit => {}
         }
     }
@@ -330,10 +341,8 @@ impl Runtime {
                 Err(e) => tracing::warn!("设置开机启动失败：{e}"),
             }
         }
-        if c.blacklist != self.config.blacklist || c.custom_apps != self.config.custom_apps {
-            tracing::info!("黑名单改动下次启动生效");
-        }
-        let disabled = c.disabled_meetings(&self.shared.rules);
+        let blacklist_changed = c.blacklist != self.config.blacklist || c.custom_apps != self.config.custom_apps;
+        let disabled = c.disabled_meetings(&self.base_rules);
         tracing::info!(
             "配置已更新：通知 {}，声音 {}，关掉的会议软件 {:?}",
             on_off(c.features.mute_notifications),
@@ -341,7 +350,135 @@ impl Runtime {
             disabled
         );
         self.config = c;
+        if blacklist_changed {
+            if self.machine.clear_locked(win::now_ms()) {
+                // 共享中正在保护：当前这轮不换，等本轮保护结束后再换（系统设计「S3 设置窗各页 · 黑名单」）
+                self.pending_rules = true;
+                tracing::info!("共享保护中改动黑名单，将在本轮保护结束后生效");
+            } else {
+                self.pending_rules = false;
+                self.rebuild_rules();
+                if self.machine.mode() == Mode::Manual && self.machine.protecting() {
+                    self.apply_rules_now();
+                }
+            }
+        }
         self.feed(Input::SetDisabledMeetings(disabled));
+    }
+
+    /// 用基础规则 + 当前配置重新生成规则并换进 Shared。
+    fn rebuild_rules(&mut self) {
+        let mut r = self.base_rules.clone();
+        self.config.apply(&mut r);
+        self.shared.set_rules(r);
+        self.classifier.set_rules(self.shared.rules());
+        tracing::info!("黑名单规则已更新");
+    }
+
+    /// 手动清场中黑名单改了，当场按新规则生效（系统设计「S3 设置窗各页 · 黑名单」）：
+    /// 已不在名单里的程序恢复窗口，新进名单的程序藏窗口；声音交给音频线程同样处理。
+    /// 调用前 rebuild_rules 已换好规则（快路径也已按新规则判断，不会把刚恢复的窗口再藏回去）。
+    fn apply_rules_now(&mut self) {
+        let _ = self.audio.send(AudioCmd::Rules);
+        self.classifier.clear();
+        let mut restored = 0;
+        let hidden = std::mem::take(&mut self.hidden);
+        for rec in hidden {
+            if self.classifier.get(rec.pid).is_target() {
+                self.hidden.push(rec);
+                continue;
+            }
+            let r = if self.released.remove(&rec.hwnd) { window::show_as_is(&rec) } else { window::restore(&rec) };
+            if r == RestoreResult::Restored {
+                restored += 1;
+            }
+            tracing::info!("黑名单去掉了 {}，恢复窗口 0x{:X}", rec.exe, rec.hwnd);
+            self.append(&Entry::RestoredWindow { hwnd: rec.hwnd });
+        }
+        let hid = self.hide_targets();
+        tracing::info!("清场中黑名单改动，当场生效：新藏 {hid} 个窗口，恢复 {restored} 个窗口");
+    }
+
+    /// 按当前规则藏起所有目标窗口（已经藏着的跳过），返回这次新藏了几个。
+    fn hide_targets(&mut self) -> usize {
+        let popups = self.shared.hide_popups();
+        let rules = self.shared.rules();
+        let mut n = 0;
+        for (hwnd, pid, exe, kind) in window::collect_targets(&mut self.classifier, &rules) {
+            if !popups && kind != WindowKind::Window {
+                continue;
+            }
+            if self.hidden.iter().any(|r| r.hwnd == win::raw_of(hwnd)) {
+                continue;
+            }
+            let rec = window::capture(hwnd, pid, &exe, kind);
+            // 先写恢复日志，再隐藏；写不进去就不碰这个窗口
+            if kind == WindowKind::Window && !self.append(&Entry::Window(rec.clone())) {
+                continue;
+            }
+            window::hide(hwnd);
+            tracing::info!("隐藏 {exe} {}", win::describe(hwnd));
+            self.remember(rec);
+            n += 1;
+        }
+        n
+    }
+
+    /// 托盘右键「窗口找回」（系统设计「恢复与崩溃恢复」）：
+    /// - 手动清场中：等同于恢复（ToggleClear）
+    /// - 其它正在保护中（预警、共享中、结束宽限期）：忽略，避免和即将执行的 release 打架
+    /// - 平时：按最近一份恢复日志（优先未完成的 recovery.journal，否则最近一份 .done）
+    ///   把还存在且仍不可见的窗口 SW_SHOWNA 一次，声音照日志恢复，最后发 S4 提示。
+    fn recover(&mut self) {
+        if self.machine.mode() == Mode::Manual {
+            self.feed(Input::ToggleClear);
+            return;
+        }
+        if self.machine.protecting() {
+            tracing::info!("正在保护中，忽略窗口找回");
+            return;
+        }
+        let pending = match self.journal.read_pending() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("读恢复日志失败：{e}");
+                journal::Pending::default()
+            }
+        };
+        let (records, from_current) = if !pending.is_empty() {
+            (pending, true)
+        } else {
+            let done = journal::latest_done(self.journal.path())
+                .ok()
+                .flatten()
+                .and_then(|p| journal::read_all_records(&p).ok())
+                .unwrap_or_default();
+            (done, false)
+        };
+        let unmuted = muter::restore_records(&records.audio);
+        let mut recovered = 0usize;
+        for rec in records.windows.iter().rev().filter(|r| r.kind == WindowKind::Window) {
+            let hwnd = win::hwnd_of(rec.hwnd);
+            if !win::is_window(hwnd) || win::window_pid(hwnd) != rec.pid || win::visible(hwnd) {
+                continue;
+            }
+            if window::show_as_is(rec) == RestoreResult::Restored {
+                recovered += 1;
+            }
+        }
+        if from_current && let Err(e) = self.journal.archive(&win::file_stamp(), KEEP_DONE) {
+            tracing::warn!("找回后归档恢复日志失败：{e}");
+        }
+        tracing::info!("窗口找回完成：找回 {recovered} 个窗口，恢复 {unmuted} 路声音");
+        if recovered > 0 && unmuted > 0 {
+            self.toast("已找回", format!("{recovered} 个窗口 · {unmuted} 路声音"));
+        } else if recovered > 0 {
+            self.toast("已找回", format!("{recovered} 个窗口"));
+        } else if unmuted > 0 {
+            self.toast("已找回", format!("{unmuted} 路声音"));
+        } else {
+            self.toast("窗口找回", "没有要找回的窗口".into());
+        }
     }
 
     fn append(&mut self, e: &Entry) -> bool {
@@ -410,20 +547,7 @@ impl Runtime {
         self.shared.guard_active.store(true, Ordering::Release);
 
         self.classifier.clear();
-        let popups = self.shared.hide_popups();
-        for (hwnd, pid, exe, kind) in window::collect_targets(&mut self.classifier, &self.shared.rules) {
-            if !popups && kind != WindowKind::Window {
-                continue;
-            }
-            let rec = window::capture(hwnd, pid, &exe, kind);
-            // 先写恢复日志，再隐藏；写不进去就不碰这个窗口
-            if kind == WindowKind::Window && !self.append(&Entry::Window(rec.clone())) {
-                continue;
-            }
-            window::hide(hwnd);
-            tracing::info!("隐藏 {exe} {}", win::describe(hwnd));
-            self.remember(rec);
-        }
+        self.hide_targets();
         tracing::info!(
             "开始保护（{}）：隐藏 {} 个窗口，用时 {} ms",
             if silent { "共享" } else { "手动" },
@@ -465,6 +589,9 @@ impl Runtime {
         );
         self.released.clear();
         self.clear_journal_if_done();
+        if std::mem::take(&mut self.pending_rules) {
+            self.rebuild_rules();
+        }
     }
 
     fn clear_journal_if_done(&mut self) {

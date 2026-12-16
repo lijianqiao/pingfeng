@@ -9,14 +9,9 @@
 use std::cell::RefCell;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
-use windows::Win32::Graphics::Direct2D::{
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, ID2D1Bitmap1, ID2D1DeviceContext,
-};
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER, ScreenToClient};
-use windows::Win32::Graphics::Imaging::{GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, WICBitmapCacheOnLoad};
+use windows::Win32::Graphics::Imaging::IWICBitmapSource;
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_DIB;
@@ -25,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, HTCLIENT, HTTRANSPARENT, IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE, SetCursor, SetTimer,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR, WM_TIMER,
 };
-use windows::core::{Interface, Result, w};
+use windows::core::{Result, w};
 
 use super::anim::{self, POP, Tween};
 use super::gfx::{self, Gfx, R, SHADOW_REPORT, Text, theme};
@@ -192,13 +187,14 @@ fn paint(dc: &ID2D1DeviceContext, g: &Gfx, c: &Card, icons_src: &[Option<IWICBit
         for (i, app) in c.apps.iter().enumerate() {
             let (cx, cy) = (x + AVATAR / 2.0, ay + AVATAR / 2.0);
             gfx::fill_circle(dc, cx, cy, AVATAR / 2.0, gfx::rgb(theme::BAR));
-            let bmp: Option<ID2D1Bitmap1> = icons_src
-                .get(i)
-                .and_then(|s| s.as_ref())
-                .and_then(|s| unsafe { dc.CreateBitmapFromWicBitmap(s, None) }.ok());
-            match (app, bmp) {
-                (BlockedApp::Exe(_), Some(b)) => gfx::draw_bitmap(dc, &b, R::new(cx - 12.0, cy - 12.0, 24.0, 24.0)),
-                _ => g.stroke_icon(dc, &icons::BELL, (cx - 9.0, cy - 9.0), 18.0, theme::TEXT2, 2.0),
+            let drawn = match (app, icons_src.get(i).and_then(|s| s.as_ref())) {
+                (BlockedApp::Exe(_), Some(src)) => {
+                    gfx::draw_wic_bitmap(dc, src, R::new(cx - 12.0, cy - 12.0, 24.0, 24.0))
+                }
+                _ => false,
+            };
+            if !drawn {
+                g.stroke_icon(dc, &icons::BELL, (cx - 9.0, cy - 9.0), 18.0, theme::TEXT2, 2.0);
             }
             x += AVATAR + 8.0;
         }
@@ -499,42 +495,13 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     res
 }
 
-/// 离屏画图：按 DIP 尺寸和 DPI 建 WIC 位图，画完返回 (宽, 高, 预乘 BGRA 像素，从上到下)。
-fn offscreen(g: &Gfx, w: f32, h: f32, dpi: f32, f: impl FnOnce(&ID2D1DeviceContext)) -> Result<(u32, u32, Vec<u8>)> {
-    let k = dpi / 96.0;
-    let (pw, ph) = ((w * k).ceil() as u32, (h * k).ceil() as u32);
-    unsafe {
-        let bmp = g.wic.CreateBitmap(pw, ph, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: dpi,
-            dpiY: dpi,
-            usage: D2D1_RENDER_TARGET_USAGE_NONE,
-            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-        };
-        let rt = g.d2d.CreateWicBitmapRenderTarget(&bmp, &props)?;
-        let dc: ID2D1DeviceContext = rt.cast()?;
-        dc.BeginDraw();
-        gfx::begin(&dc, dpi);
-        f(&dc);
-        dc.EndDraw(None, None)?;
-        let mut buf = vec![0u8; (pw * ph * 4) as usize];
-        bmp.CopyPixels(std::ptr::null(), pw * 4, &mut buf)?;
-        Ok((pw, ph, buf))
-    }
-}
-
 /// 分享图片：卡片放在页面底色上，四周留 24，2 倍清晰度。
 fn render_image(g: &Gfx, rep: Option<&Report>) -> Result<(u32, u32, Vec<u8>)> {
     const PAD: f32 = 24.0;
     const DPI: f32 = 192.0;
     let card = layout(g, rep)?;
     let icons = load_icons(g, &card.apps, (24.0 * DPI / 96.0) as u32);
-    offscreen(g, WIDTH + 2.0 * PAD, card.h + 2.0 * PAD, DPI, |dc| {
+    gfx::offscreen(g, WIDTH + 2.0 * PAD, card.h + 2.0 * PAD, DPI, |dc| {
         unsafe { dc.Clear(Some(&gfx::rgb(theme::PAGE))) };
         paint(dc, g, &card, &icons, PAD, PAD);
     })
@@ -588,7 +555,9 @@ pub mod preview {
     //! 把 S4、S5 离屏画成 PNG（target\ui-preview\），对照原型看。手动跑：
     //! cargo test ui_preview -- --ignored
     use super::*;
-    use windows::Win32::Graphics::Imaging::{GUID_ContainerFormatPng, WICBitmapEncoderNoCache};
+    use windows::Win32::Graphics::Imaging::{
+        GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA, WICBitmapEncoderNoCache,
+    };
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, STGM_CREATE, STGM_WRITE};
     use windows::Win32::UI::Shell::SHCreateStreamOnFileW;
 
@@ -655,7 +624,7 @@ pub mod preview {
                 bx += b.rect.w + 10.0;
             }
             btns[0].set_hover(true, 0);
-            let (w, h, px) = offscreen(&g, WIDTH + 2.0 * side, top + card.h + bottom, 192.0, |dc| {
+            let (w, h, px) = gfx::offscreen(&g, WIDTH + 2.0 * side, top + card.h + bottom, 192.0, |dc| {
                 unsafe { dc.Clear(Some(&gfx::rgb(theme::PAGE))) };
                 let r = R::new(side, top, WIDTH, card.h);
                 gfx::shadow(dc, r, RADIUS, SHADOW_REPORT);
@@ -674,12 +643,169 @@ pub mod preview {
         {
             let c = toast::layout(&g, title, text).unwrap();
             let (side, top, bottom) = gfx::SHADOW_TOAST.margins();
-            let (w, h, px) = offscreen(&g, toast::WIDTH + 2.0 * side, top + c.h + bottom, 192.0, |dc| {
+            let (w, h, px) = gfx::offscreen(&g, toast::WIDTH + 2.0 * side, top + c.h + bottom, 192.0, |dc| {
                 unsafe { dc.Clear(Some(&gfx::rgb(0xDDE4EA))) };
                 toast::paint(dc, &g, &c, R::new(side, top, toast::WIDTH, c.h));
             })
             .unwrap();
             save_png(&g, &format!("target/ui-preview/toast-{i}.png"), w, h, &px).unwrap();
+        }
+
+        // S2 托盘弹窗（守护中 / 静默保护中 / 已暂停）
+        let cfg = crate::store::config::Config::default();
+        let pop_cases = [
+            (
+                "popup-idle",
+                crate::core::Snapshot {
+                    mode: crate::core::machine::Mode::Idle,
+                    protecting: false,
+                    paused_left_ms: None,
+                },
+            ),
+            (
+                "popup-protecting",
+                crate::core::Snapshot {
+                    mode: crate::core::machine::Mode::Sharing,
+                    protecting: true,
+                    paused_left_ms: None,
+                },
+            ),
+            (
+                "popup-paused",
+                crate::core::Snapshot {
+                    mode: crate::core::machine::Mode::Paused,
+                    protecting: false,
+                    paused_left_ms: Some(45 * 60_000),
+                },
+            ),
+        ];
+        for (name, snap) in &pop_cases {
+            let (side, top, bottom) = gfx::SHADOW_POPUP.margins();
+            let (w, h, px) = gfx::offscreen(
+                &g,
+                super::super::popup::WIDTH + 2.0 * side,
+                top + super::super::popup::HEIGHT + bottom,
+                192.0,
+                |dc| {
+                    unsafe { dc.Clear(Some(&gfx::rgb(0xDDE4EA))) };
+                    super::super::popup::paint_preview(
+                        dc,
+                        &g,
+                        snap,
+                        &cfg,
+                        R::new(side, top, super::super::popup::WIDTH, super::super::popup::HEIGHT),
+                    );
+                },
+            )
+            .unwrap();
+            save_png(&g, &format!("target/ui-preview/{name}.png"), w, h, &px).unwrap();
+        }
+
+        // 托盘右键小菜单
+        {
+            let (side, top, bottom) = gfx::SHADOW_MENU.margins();
+            let (w, h, px) = gfx::offscreen(
+                &g,
+                super::super::menu::WIDTH + 2.0 * side,
+                top + super::super::menu::HEIGHT + bottom,
+                192.0,
+                |dc| {
+                    unsafe { dc.Clear(Some(&gfx::rgb(0xDDE4EA))) };
+                    super::super::menu::paint_preview(
+                        dc,
+                        &g,
+                        false,
+                        Some(1),
+                        R::new(side, top, super::super::menu::WIDTH, super::super::menu::HEIGHT),
+                    );
+                },
+            )
+            .unwrap();
+            save_png(&g, "target/ui-preview/menu.png", w, h, &px).unwrap();
+        }
+
+        // S3 设置窗 6 页
+        let base_rules = crate::store::rules::Rules::builtin();
+        let mut s3_cfg = cfg.clone();
+        s3_cfg.custom_apps.push(crate::store::config::CustomApp {
+            name: "记事本".into(),
+            exe: "notepad.exe".into(),
+            enabled: true,
+        });
+        let app_icons = super::super::settings::load_app_icons(&g, &base_rules, &s3_cfg, 64);
+        let s3_tabs = [
+            ("settings-home", super::super::settings_pages::Tab::Home),
+            ("settings-black", super::super::settings_pages::Tab::Blacklist),
+            ("settings-kw", super::super::settings_pages::Tab::Keywords),
+            ("settings-hot", super::super::settings_pages::Tab::Hotkeys),
+            ("settings-meet", super::super::settings_pages::Tab::Meetings),
+            ("settings-about", super::super::settings_pages::Tab::About),
+        ];
+        let idle_snap =
+            crate::core::Snapshot { mode: crate::core::machine::Mode::Idle, protecting: false, paused_left_ms: None };
+        for (name, tab) in s3_tabs {
+            let mut toggles = super::super::widgets::ToggleAnims::default();
+            let mut scroll = super::super::widgets::ScrollView::default();
+            let (w, h, px) = gfx::offscreen(
+                &g,
+                super::super::settings_pages::WIN_W,
+                super::super::settings_pages::WIN_H,
+                192.0,
+                |dc| {
+                    let mut v = super::super::settings_pages::View {
+                        tab,
+                        snap: &idle_snap,
+                        config: &s3_cfg,
+                        base_rules: &base_rules,
+                        app_icons: &app_icons,
+                        toggles: &mut toggles,
+                        scroll: &mut scroll,
+                        hover: None,
+                        kw_editing: false,
+                        blacklist_err: None,
+                        recording: None,
+                        hotkey_err: None,
+                        licenses_open: false,
+                        mica: false,
+                        now: 0,
+                    };
+                    super::super::settings_pages::paint_window(dc, &g, &mut v);
+                },
+            )
+            .unwrap();
+            save_png(&g, &format!("target/ui-preview/{name}.png"), w, h, &px).unwrap();
+        }
+
+        // S6 首次引导 3 步
+        for (idx, (name, step, trial)) in [
+            ("onboarding-1", 0usize, super::super::onboarding::Trial::Waiting),
+            ("onboarding-2", 1usize, super::super::onboarding::Trial::Waiting),
+            ("onboarding-3", 2usize, super::super::onboarding::Trial::Cleared),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = idx;
+            let mut toggles = super::super::widgets::ToggleAnims::default();
+            let mut scroll = super::super::widgets::ScrollView::default();
+            let (w, h, px) =
+                gfx::offscreen(&g, super::super::onboarding::WIN_W, super::super::onboarding::WIN_H, 192.0, |dc| {
+                    let mut v = super::super::onboarding::View {
+                        step,
+                        trial,
+                        config: &cfg,
+                        base_rules: &base_rules,
+                        app_icons: &app_icons,
+                        toggles: &mut toggles,
+                        scroll: &mut scroll,
+                        hover: None,
+                        mica: false,
+                        now: 0,
+                    };
+                    super::super::onboarding::paint_window(dc, &g, &mut v);
+                })
+                .unwrap();
+            save_png(&g, &format!("target/ui-preview/{name}.png"), w, h, &px).unwrap();
         }
     }
 }
@@ -722,5 +848,52 @@ mod live {
         }
         close();
         toast::close();
+    }
+}
+
+#[cfg(test)]
+mod live_windows {
+    //! 真窗口看 S2 / 右键菜单 / S3 / S6（按 PINGFENG_LIVE 选：popup、menu、settings、onboarding）。手动跑：
+    //! PINGFENG_LIVE=settings cargo test ui_live_windows -- --ignored
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
+
+    use crate::core::Snapshot;
+    use crate::core::machine::Mode;
+    use crate::store::config::Config;
+    use crate::store::rules::Rules;
+    use crate::ui::{menu, onboarding, popup, settings};
+    use crate::win;
+
+    #[test]
+    #[ignore]
+    fn ui_live_windows() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let snap = Snapshot { mode: Mode::Idle, protecting: false, paused_left_ms: None };
+        let which = std::env::var("PINGFENG_LIVE").unwrap_or_else(|_| "settings".into());
+        match which.as_str() {
+            "popup" => popup::toggle(snap.clone(), Config::default()),
+            "menu" => menu::show(&snap),
+            "onboarding" => onboarding::open(Config::default(), Rules::builtin()),
+            _ => settings::open(snap.clone(), Config::default(), Rules::builtin()),
+        }
+        let secs: u64 = std::env::var("PINGFENG_LIVE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+        let end = win::now_ms() + secs * 1000;
+        let mut msg = MSG::default();
+        while win::now_ms() < end {
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        popup::close();
+        menu::close();
+        settings::close();
+        onboarding::close_silent();
     }
 }

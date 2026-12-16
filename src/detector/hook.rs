@@ -22,11 +22,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::share::ShareDetector;
 use crate::core::{Event, Shared};
 use crate::guard::fast::FastGuard;
+use crate::store::rules::Rules;
 use crate::win::{self, process::Classifier};
 
 struct HookState {
     shared: Arc<Shared>,
     tx: Sender<Event>,
+    rules: Arc<Rules>,
+    rules_gen: u64,
     classifier: Classifier,
     share: ShareDetector,
     guard: FastGuard,
@@ -69,18 +72,24 @@ fn handle(st: &mut HookState, hwnd: HWND, event: u32, event_time: u32) {
     if st.guard.sync(&st.shared) {
         st.classifier.clear();
     }
+    let rg = st.shared.rules_gen();
+    if rg != st.rules_gen {
+        st.rules = st.shared.rules();
+        st.rules_gen = rg;
+        st.classifier.set_rules(st.rules.clone());
+    }
     let pid = if event == EVENT_OBJECT_DESTROY { 0 } else { win::window_pid(hwnd) };
     let info = (pid != 0).then(|| st.classifier.get(pid));
     let info = info.as_deref();
 
     // 销毁事件拿不到 pid，只对 CREATE/SHOW/HIDE 以外的情况按句柄处理
-    if let Some(input) = st.share.on_event(&st.shared.rules, event, hwnd, info) {
+    if let Some(input) = st.share.on_event(&st.rules, event, hwnd, info) {
         let _ = st.tx.send(Event::Input(input));
     }
     if event == EVENT_OBJECT_CREATE {
         return;
     }
-    if let Some(ev) = st.guard.on_event(&st.shared, event, hwnd, info, event_time) {
+    if let Some(ev) = st.guard.on_event(&st.shared, &st.rules, event, hwnd, info, event_time) {
         let _ = st.tx.send(ev);
     }
 }
@@ -94,15 +103,19 @@ pub fn spawn(shared: Arc<Shared>, tx: Sender<Event>) -> std::io::Result<(JoinHan
             let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
             let _ = id_tx.send(GetCurrentThreadId());
         }
+        let rules = shared.rules();
+        let rules_gen = shared.rules_gen();
         let mut st = HookState {
-            classifier: Classifier::new(shared.rules.clone()),
+            classifier: Classifier::new(rules.clone()),
+            rules,
+            rules_gen,
             shared,
             tx,
             share: ShareDetector::default(),
             guard: FastGuard::default(),
         };
         // 屏风启动时如果已经在共享，补发共享开始
-        for input in st.share.initial_scan(&st.shared.rules, &mut st.classifier) {
+        for input in st.share.initial_scan(&st.rules, &mut st.classifier) {
             tracing::info!("启动时发现正在共享：{input:?}");
             let _ = st.tx.send(Event::Input(input));
         }

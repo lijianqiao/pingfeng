@@ -28,7 +28,7 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         let w = unsafe { WindowFromPoint(POINT { x: info.pt.x, y: info.pt.y }) };
         if !w.0.is_null() {
             let root = unsafe { GetAncestor(w, GA_ROOT) };
-            if shared.rules.is_shell_class(&win::class_name(root)) {
+            if shared.is_shell_class(&win::class_name(root)) {
                 // 0 留作「从没点过」
                 shared.last_shell_click.store(info.time.max(1), Ordering::Release);
             }

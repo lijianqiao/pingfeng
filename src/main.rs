@@ -74,7 +74,8 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let (mut rules, why) = Rules::load(&paths::rules_override());
+    let (base_rules, why) = Rules::load(&paths::rules_override());
+    let mut rules = base_rules.clone();
     let config_path = paths::config_file();
     let (config, cwhy) = Config::load(&config_path);
     config.apply(&mut rules);
@@ -103,8 +104,15 @@ fn run() -> anyhow::Result<()> {
 
     let audio = muter::spawn(shared.clone(), audio_rx, ev_tx.clone(), journal.clone())?;
     let link = core::runtime::UiLink { tx: ui_tx, hwnd: ui_hwnd.0 as usize as u64 };
-    let runtime =
-        core::runtime::Runtime::new(shared.clone(), audio_tx, &journal, config.clone(), config_path.clone(), link)?;
+    let runtime = core::runtime::Runtime::new(
+        shared.clone(),
+        base_rules.clone(),
+        audio_tx,
+        &journal,
+        config.clone(),
+        config_path.clone(),
+        link,
+    )?;
     let core = std::thread::Builder::new().name("core".into()).spawn(move || {
         let _done = done_tx;
         runtime.run(ev_rx);
@@ -117,7 +125,7 @@ fn run() -> anyhow::Result<()> {
         config.hotkeys.pause
     );
 
-    ui::run(ui_hwnd, ev_tx.clone(), ui_rx, done_rx, config, console);
+    ui::run(ui_hwnd, ev_tx.clone(), ui_rx, done_rx, config, base_rules, console);
 
     tracing::info!("正在退出，先恢复全部");
     let _ = ev_tx.send(core::Event::Quit);
