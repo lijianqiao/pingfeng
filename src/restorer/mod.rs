@@ -35,6 +35,10 @@ pub fn recover(path: &Path) -> anyhow::Result<()> {
                     still += 1;
                     tracing::warn!("{}（0x{:X}）恢复后仍不可见", rec.exe, rec.hwnd);
                 }
+                RestoreResult::Hung => {
+                    still += 1;
+                    tracing::warn!("{}（0x{:X}）所在程序未响应，这次没能恢复", rec.exe, rec.hwnd);
+                }
             }
         }
         tracing::info!("窗口恢复 {ok} 个，已关闭跳过 {gone} 个，仍不可见 {still} 个");

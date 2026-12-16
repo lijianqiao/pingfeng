@@ -1,14 +1,20 @@
 //! 窗口的隐藏与恢复。来自验证程序 wechat_hide / popup_hide。
+//!
+//! 执行器（2026-12-17，打磨方案 A1）：跨线程的 ShowWindow / SetWindowPos 是同步的，目标程序「未响应」时
+//! 调用方会一直等，core 和钩子线程跟着卡死。所以：隐藏一律 ShowWindowAsync；恢复前先看 IsHungAppWindow，
+//! 未响应的先不动（返回 Hung，由 core 稍后重试）；恢复用异步显示和 SWP_ASYNCWINDOWPOS；
+//! 异步之后用 settle() 短暂等一下再复核可见性。
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GW_OWNER, GetForegroundWindow, GetWindow, GetWindowPlacement,
-    GetWindowThreadProcessId, HWND_TOP, IsIconic, MSG, PM_NOREMOVE, PeekMessageW, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT,
-    WINDOWPLACEMENT_FLAGS, WM_USER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GetWindowThreadProcessId, HWND_TOP, IsHungAppWindow, IsIconic, MSG, PM_NOREMOVE, PeekMessageW, SW_HIDE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPlacement, SetWindowPos,
+    ShowWindow, ShowWindowAsync, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WM_USER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST,
 };
 use windows::core::BOOL;
 
@@ -68,9 +74,27 @@ pub fn capture(hwnd: HWND, pid: u32, exe: &str, kind: WindowKind) -> WindowRecor
     }
 }
 
+/// 隐藏：投递给目标线程，不等它处理完（对方未响应也不会卡住调用方）。
 pub fn hide(hwnd: HWND) {
     unsafe {
-        let _ = ShowWindow(hwnd, SW_HIDE);
+        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+    }
+}
+
+/// 目标窗口所在线程是不是「未响应」（5 秒没处理消息）。
+pub fn hung(hwnd: HWND) -> bool {
+    unsafe { IsHungAppWindow(hwnd).as_bool() }
+}
+
+/// 异步隐藏 / 显示之后，最多等 max_ms 让窗口状态落定；返回每个窗口最后是否可见。
+pub fn settle(hwnds: &[HWND], want_visible: bool, max_ms: u64) -> Vec<bool> {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(max_ms);
+    loop {
+        let vis: Vec<bool> = hwnds.iter().map(|&h| win::visible(h)).collect();
+        if vis.iter().all(|&v| v == want_visible) || std::time::Instant::now() >= end {
+            return vis;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -90,9 +114,10 @@ pub fn covers_monitor(hwnd: HWND) -> bool {
 
 /// 藏全屏窗口：先最小化让它退出独占全屏，再藏（系统设计「守护 · 整套一起藏 · 全屏游戏」）。
 pub fn hide_fullscreen(hwnd: HWND) {
+    // 两条都投递到目标线程的队列里，按顺序执行
     unsafe {
-        let _ = ShowWindow(hwnd, SW_MINIMIZE);
-        let _ = ShowWindow(hwnd, SW_HIDE);
+        let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+        let _ = ShowWindowAsync(hwnd, SW_HIDE);
     }
 }
 
@@ -154,6 +179,8 @@ pub enum RestoreResult {
     Gone,
     /// 调了恢复但窗口还是不可见（对方程序自己又藏了）
     StillHidden,
+    /// 窗口所在程序未响应：这次没动它，稍后重试
+    Hung,
 }
 
 /// 按原位置、原最大化/最小化状态恢复，不抢焦点，放到最上层。
@@ -166,6 +193,9 @@ pub fn restore(rec: &WindowRecord) -> RestoreResult {
     if !win::is_window(hwnd) || win::window_pid(hwnd) != rec.pid {
         return RestoreResult::Gone;
     }
+    if hung(hwnd) {
+        return RestoreResult::Hung;
+    }
     let mut wp = to_win(&rec.placement);
     // 恢复时不抢焦点：普通→不激活显示，最小化→最小化不激活。最大化没有不激活的版本，保持原样。
     wp.showCmd = match wp.showCmd {
@@ -174,11 +204,20 @@ pub fn restore(rec: &WindowRecord) -> RestoreResult {
         x => x,
     };
     unsafe {
+        // 刚确认过没有未响应，SetWindowPlacement 同步做；显示和置顶投递过去不等
         let _ = SetWindowPlacement(hwnd, &wp);
-        let _ = ShowWindow(hwnd, SW_SHOWNA);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = ShowWindowAsync(hwnd, SW_SHOWNA);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
     }
-    if win::visible(hwnd) { RestoreResult::Restored } else { RestoreResult::StillHidden }
+    RestoreResult::Restored
 }
 
 /// 共享中放行过的窗口：你可能挪过它，不按原位置摆，只把它显示出来（不抢焦点）。
@@ -187,10 +226,13 @@ pub fn show_as_is(rec: &WindowRecord) -> RestoreResult {
     if !win::is_window(hwnd) || win::window_pid(hwnd) != rec.pid {
         return RestoreResult::Gone;
     }
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNA);
+    if hung(hwnd) {
+        return RestoreResult::Hung;
     }
-    if win::visible(hwnd) { RestoreResult::Restored } else { RestoreResult::StillHidden }
+    unsafe {
+        let _ = ShowWindowAsync(hwnd, SW_SHOWNA);
+    }
+    RestoreResult::Restored
 }
 
 /// 全屏窗口恢复并给焦点：SW_RESTORE 让游戏回到全屏。
@@ -199,11 +241,25 @@ pub fn restore_active(rec: &WindowRecord) -> RestoreResult {
     if !win::is_window(hwnd) || win::window_pid(hwnd) != rec.pid {
         return RestoreResult::Gone;
     }
+    if hung(hwnd) {
+        return RestoreResult::Hung;
+    }
     unsafe {
         let _ = ShowWindow(hwnd, SW_RESTORE);
     }
     bring_to_front(hwnd);
-    if win::visible(hwnd) { RestoreResult::Restored } else { RestoreResult::StillHidden }
+    RestoreResult::Restored
+}
+
+/// 一批恢复之后复核：标成 Restored 的，等一会儿还不可见的改成 StillHidden。
+pub fn verify_restored(recs: &[&WindowRecord], results: &mut [RestoreResult]) {
+    let idx: Vec<usize> = (0..results.len()).filter(|&i| results[i] == RestoreResult::Restored).collect();
+    let hwnds: Vec<HWND> = idx.iter().map(|&i| win::hwnd_of(recs[i].hwnd)).collect();
+    for (k, vis) in settle(&hwnds, true, 200).into_iter().enumerate() {
+        if !vis {
+            results[idx[k]] = RestoreResult::StillHidden;
+        }
+    }
 }
 
 /// 所有顶层窗口，按 z 序从上到下。

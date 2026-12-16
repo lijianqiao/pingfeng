@@ -104,7 +104,14 @@ pub struct Runtime {
     tray_on: bool,
     /// 下一次再藏一遍托盘图标的时刻（now_ms）
     tray_next: Option<u64>,
+    /// 恢复时所在程序未响应、这次没动的窗口（仍记在恢复日志里），稍后重试
+    hung: Vec<WindowRecord>,
+    /// 下一次重试未响应窗口的时刻（now_ms）
+    hung_next: Option<u64>,
 }
+
+/// 多久重试一次恢复未响应的窗口
+const HUNG_RETRY_MS: u64 = 2_000;
 
 /// 保护中多久再藏一遍托盘图标
 const TRAY_REASSERT_MS: u64 = 2_000;
@@ -153,6 +160,8 @@ impl Runtime {
             tray_hidden: Vec::new(),
             tray_on: false,
             tray_next: None,
+            hung: Vec::new(),
+            hung_next: None,
         })
     }
 
@@ -184,12 +193,15 @@ impl Runtime {
     /// 最近的定时器：状态机的、离开计时的、再藏托盘图标的。
     fn next_deadline(&self) -> Option<u64> {
         let away = self.config.triggers.away.then_some(self.away_next);
-        [self.machine.next_deadline(), away, self.tray_next].into_iter().flatten().min()
+        [self.machine.next_deadline(), away, self.tray_next, self.hung_next].into_iter().flatten().min()
     }
 
     /// 离开电脑：到点就清场（只清场，不恢复）。保护中到点再藏一遍托盘图标。
     fn poll_triggers(&mut self) {
         let now = win::now_ms();
+        if self.hung_next.is_some_and(|t| now >= t) {
+            self.retry_hung();
+        }
         if self.tray_next.is_some_and(|t| now >= t) {
             if self.machine.protecting() && !self.tray_hidden.is_empty() {
                 for t in &self.tray_hidden {
@@ -225,6 +237,28 @@ impl Runtime {
             if self.away.check(last, idle, threshold, can_clear, busy) {
                 self.clear_by(&format!("离开电脑 {} 分钟", threshold / 60_000));
             }
+        }
+    }
+
+    /// 重试恢复上次因为程序未响应没动的窗口（保护中不动，等结束保护）。
+    fn retry_hung(&mut self) {
+        self.hung_next = None;
+        if self.machine.protecting() || self.hung.is_empty() {
+            return;
+        }
+        for rec in std::mem::take(&mut self.hung) {
+            match window::restore(&rec) {
+                RestoreResult::Hung => self.hung.push(rec),
+                r => {
+                    tracing::info!("{}（0x{:X}）恢复响应了，补恢复：{r:?}", rec.exe, rec.hwnd);
+                    self.append(&Entry::RestoredWindow { hwnd: rec.hwnd });
+                }
+            }
+        }
+        if self.hung.is_empty() {
+            self.clear_journal_if_done();
+        } else {
+            self.hung_next = Some(win::now_ms() + HUNG_RETRY_MS);
         }
     }
 
@@ -460,6 +494,11 @@ impl Runtime {
                 continue;
             }
             let r = if self.released.remove(&rec.hwnd) { window::show_as_is(&rec) } else { window::restore(&rec) };
+            if r == RestoreResult::Hung {
+                tracing::warn!("{}（0x{:X}）未响应，结束保护后再恢复", rec.exe, rec.hwnd);
+                self.hung.push(rec);
+                continue;
+            }
             if r == RestoreResult::Restored {
                 restored += 1;
             }
@@ -502,7 +541,7 @@ impl Runtime {
     fn hide_targets(&mut self) -> usize {
         let popups = self.shared.hide_popups();
         let rules = self.shared.rules();
-        let mut n = 0;
+        let mut recs: Vec<WindowRecord> = Vec::new();
         for (hwnd, pid, exe, kind) in window::collect_targets(&mut self.classifier, &rules, self.shared.all_browsers())
         {
             if !popups && kind != WindowKind::Window {
@@ -513,31 +552,49 @@ impl Runtime {
             }
             let mut rec = window::capture(hwnd, pid, &exe, kind);
             rec.fullscreen = kind == WindowKind::Window && window::covers_monitor(hwnd);
-            // 先写恢复日志，再隐藏；写不进去就不碰这个窗口
-            if kind == WindowKind::Window && !self.append(&Entry::Window(rec.clone())) {
-                continue;
-            }
+            recs.push(rec);
+        }
+        // 先整批写恢复日志（只 flush 一次），再隐藏；写不进去就一个都不碰
+        let entries: Vec<Entry> =
+            recs.iter().filter(|r| r.kind == WindowKind::Window).map(|r| Entry::Window(r.clone())).collect();
+        if let Err(e) = self.journal.append_many(&entries) {
+            tracing::error!("写恢复日志失败，这次不藏主窗口：{e}");
+            recs.retain(|r| r.kind != WindowKind::Window);
+        }
+        for rec in &recs {
+            let hwnd = win::hwnd_of(rec.hwnd);
             if rec.fullscreen {
                 window::hide_fullscreen(hwnd);
             } else {
                 window::hide(hwnd);
             }
             tracing::info!(
-                "隐藏 {exe} {}{}",
+                "隐藏 {} {}{}",
+                rec.exe,
                 win::describe(hwnd),
                 if rec.fullscreen { "（全屏，先最小化）" } else { "" }
             );
-            if win::visible(hwnd) {
-                if process::is_elevated(pid) && !process::self_elevated() {
-                    tracing::warn!(
-                        "{exe} 以管理员身份运行，普通权限的屏风藏不了它（Windows 限制），以管理员身份运行屏风才行"
-                    );
-                } else {
-                    tracing::warn!("{exe} 的窗口隐藏后仍可见");
-                }
+        }
+        // 异步隐藏：等一小会儿再复核
+        let hwnds: Vec<_> = recs.iter().map(|r| win::hwnd_of(r.hwnd)).collect();
+        for (rec, vis) in recs.iter().zip(window::settle(&hwnds, false, 150)) {
+            if !vis {
+                continue;
             }
+            if process::is_elevated(rec.pid) && !process::self_elevated() {
+                tracing::warn!(
+                    "{} 以管理员身份运行，普通权限的屏风藏不了它（Windows 限制），以管理员身份运行屏风才行",
+                    rec.exe
+                );
+            } else if window::hung(win::hwnd_of(rec.hwnd)) {
+                tracing::warn!("{} 未响应，隐藏请求已投递，等它恢复响应后生效", rec.exe);
+            } else {
+                tracing::warn!("{} 的窗口隐藏后仍可见", rec.exe);
+            }
+        }
+        let n = recs.len();
+        for rec in recs {
             self.remember(rec);
-            n += 1;
         }
         n
     }
@@ -718,6 +775,14 @@ impl Runtime {
         self.shared.guard_active.store(true, Ordering::Release);
 
         self.classifier.clear();
+        // 上次没恢复成的（程序未响应）还藏着、还在日志里：并回待恢复列表
+        self.hung_next = None;
+        let hung = std::mem::take(&mut self.hung);
+        for rec in hung {
+            if !self.hidden.iter().any(|r| r.hwnd == rec.hwnd) {
+                self.hidden.push(rec);
+            }
+        }
         if self.config.features.hide_desktop_icons {
             self.hide_desktop_icons();
         }
@@ -756,7 +821,9 @@ impl Runtime {
         let (mut ok, mut gone, mut still) = (0, 0, 0);
         let mut trays: Option<usize> = None;
         let hidden = std::mem::take(&mut self.hidden);
-        for rec in hidden.iter().rev() {
+        let order: Vec<&WindowRecord> = hidden.iter().rev().collect();
+        let mut results = Vec::with_capacity(order.len());
+        for &rec in &order {
             // 托盘图标在窗口之后、桌面图标之前放回
             if rec.kind == WindowKind::DesktopIcons && trays.is_none() {
                 trays = Some(self.restore_trays());
@@ -769,6 +836,12 @@ impl Runtime {
             } else {
                 window::restore(rec)
             };
+            results.push(r);
+        }
+        // 异步显示：等一小会儿再复核
+        window::verify_restored(&order, &mut results);
+        let mut hung = 0;
+        for (&rec, r) in order.iter().zip(results) {
             match r {
                 RestoreResult::Restored => ok += 1,
                 RestoreResult::Gone => gone += 1,
@@ -776,8 +849,18 @@ impl Runtime {
                     still += 1;
                     tracing::warn!("{}（0x{:X}）恢复后仍不可见", rec.exe, rec.hwnd);
                 }
+                RestoreResult::Hung => {
+                    // 还在日志里：稍后重试，重试成功才记「已恢复」
+                    hung += 1;
+                    tracing::warn!("{}（0x{:X}）未响应，等它恢复响应后再恢复", rec.exe, rec.hwnd);
+                    self.hung.push(rec.clone());
+                    continue;
+                }
             }
             self.append(&Entry::RestoredWindow { hwnd: rec.hwnd });
+        }
+        if hung > 0 {
+            self.hung_next = Some(win::now_ms() + HUNG_RETRY_MS);
         }
         let trays = match trays {
             Some(n) => n,
@@ -810,6 +893,7 @@ impl Runtime {
     fn clear_journal_if_done(&mut self) {
         if !self.machine.protecting()
             && self.hidden.is_empty()
+            && self.hung.is_empty()
             && self.tray_hidden.is_empty()
             && !self.audio_pending
             && let Err(e) = self.journal.archive(&win::file_stamp(), KEEP_DONE)
@@ -838,8 +922,12 @@ impl Runtime {
             }
         }
         let _ = self.audio.send(AudioCmd::Quit);
+        if !self.hung.is_empty() {
+            tracing::warn!("{} 个窗口所在程序未响应，没能恢复，下次启动会按恢复日志补上", self.hung.len());
+        }
         if !self.audio_pending
             && self.hidden.is_empty()
+            && self.hung.is_empty()
             && let Err(e) = self.journal.archive(&win::file_stamp(), KEEP_DONE)
         {
             tracing::warn!("归档恢复日志失败：{e}");

@@ -202,6 +202,20 @@ impl Journal {
         self.file.flush()
     }
 
+    /// 一次追加多条，只 flush 一次（开始保护时整批窗口先记日志再动手）。
+    pub fn append_many(&mut self, es: &[Entry]) -> io::Result<()> {
+        if es.is_empty() {
+            return Ok(());
+        }
+        let mut buf = String::new();
+        for e in es {
+            buf.push_str(&serde_json::to_string(e).map_err(io::Error::other)?);
+            buf.push('\n');
+        }
+        self.file.write_all(buf.as_bytes())?;
+        self.file.flush()
+    }
+
     pub fn read_pending(&self) -> io::Result<Pending> {
         read_pending(&self.path)
     }
@@ -309,6 +323,19 @@ mod tests {
         assert_eq!(p.windows, vec![w(1, 10)]);
         assert_eq!(p.audio, vec![a]);
         assert_eq!(p.bad_lines, 1);
+    }
+
+    #[test]
+    fn append_many_is_one_batch() {
+        let path = std::env::temp_dir().join("pingfeng-test-append-many.journal");
+        let _ = std::fs::remove_file(&path);
+        let mut j = Journal::open(&path).unwrap();
+        j.append_many(&[]).unwrap();
+        j.append_many(&[Entry::Window(w(1, 0)), Entry::Window(w(2, 0))]).unwrap();
+        let p = j.read_pending().unwrap();
+        assert_eq!(p.windows.len(), 2);
+        assert_eq!(p.bad_lines, 0);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
