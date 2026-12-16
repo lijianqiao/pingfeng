@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_NONE,
     D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_PROPERTY_TYPE_FLOAT,
-    D2D1_PROPERTY_TYPE_VECTOR4, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_PROPERTY_TYPE_VECTOR4, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
@@ -231,9 +231,13 @@ pub fn reset() {
     GFX.with(|g| *g.borrow_mut() = None);
 }
 
+/// 浮层（托盘弹窗、右键菜单、提示）用的设备，先用 WARP（CPU 渲染），不行再用显卡。
+/// 实测（RTX 4060 笔记本）：显卡设备冷启动要 2.4 秒（第一次右键托盘图标卡 2–3 秒），显卡空闲后再建也要 200 ms，
+/// 打开过一次菜单后私有内存从 8 MB 涨到 71 MB；WARP 第一次打开菜单共 89 ms，涨到 27 MB。
+/// 浮层面积小，CPU 画足够快，还不会把独显叫醒。设置窗、引导、选择窗见 create_hwnd_rt，同样用 CPU 画。
 fn d3d_device() -> Result<ID3D11Device> {
     let mut last = None;
-    for kind in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+    for kind in [D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE] {
         match try_d3d(kind) {
             Ok(d) => return Ok(d),
             Err(e) => last = Some(e),
@@ -306,6 +310,8 @@ impl Gfx {
     }
 
     /// 建普通重定向窗口的 HwndRenderTarget（设置窗 S3、引导 S6 用，可与系统 EDIT 子控件共存）。
+    /// 用软件渲染（SOFTWARE）：默认会用显卡，独显空闲时第一次打开引导要 2.3 秒；软件渲染 125–140 ms，
+    /// 悬停重画一帧约 3 ms。
     pub fn create_hwnd_rt(
         &self,
         hwnd: HWND,
@@ -315,7 +321,7 @@ impl Gfx {
         alpha: bool,
     ) -> Result<ID2D1HwndRenderTarget> {
         let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: if alpha { D2D1_ALPHA_MODE_PREMULTIPLIED } else { D2D1_ALPHA_MODE_IGNORE },
@@ -700,7 +706,7 @@ pub fn offscreen(
     unsafe {
         let bmp = g.wic.CreateBitmap(pw, ph, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
         let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
