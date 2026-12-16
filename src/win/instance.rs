@@ -1,4 +1,6 @@
-//! 单实例锁：命名互斥量 Global\Pingfeng。
+//! 单实例锁：命名互斥量 Local\Pingfeng（每个登录会话一把）。
+//! 2026-12-17（v0.1.1，打磨方案 B1）：原来用 Global\，同一台电脑上第二个 Windows 用户（快速切换用户、
+//! 远程桌面）启动屏风会直接退出。屏风只管本会话桌面上的窗口，按会话各跑一个才对。
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -10,7 +12,7 @@ impl InstanceLock {
     /// 拿到锁返回 Some；已有一个屏风在运行返回 None。
     pub fn acquire() -> anyhow::Result<Option<InstanceLock>> {
         unsafe {
-            let h = CreateMutexW(None, true, w!("Global\\Pingfeng"))?;
+            let h = CreateMutexW(None, true, w!("Local\\Pingfeng"))?;
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(h);
                 return Ok(None);
