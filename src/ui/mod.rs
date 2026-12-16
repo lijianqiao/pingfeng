@@ -71,6 +71,10 @@ struct UiState {
     snap: Snapshot,
     tray: Tray,
     taskbar_created: u32,
+    /// pingfeng.exe --quit 发来的专用退出消息（RegisterWindowMessage）
+    quit_msg: u32,
+    /// 共享保护中收到 WM_CLOSE：等共享结束再退出
+    close_pending: bool,
     /// 老板键现在注册着
     hotkey_on: bool,
     /// 正在录制新老板键（录制期间不注册）
@@ -209,6 +213,7 @@ pub fn run(
     let mut tray = Tray::new(hwnd);
     tray.add(false, &tip(&snap));
     let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let quit_msg = unsafe { RegisterWindowMessageW(crate::win::instance::QUIT_MSG) };
     STATE.with(|c| {
         *c.borrow_mut() = Some(UiState {
             hwnd,
@@ -220,6 +225,8 @@ pub fn run(
             snap,
             tray,
             taskbar_created,
+            quit_msg,
+            close_pending: false,
             hotkey_on,
             recording: false,
             onboarding_pending: need_onboarding,
@@ -390,6 +397,12 @@ fn on_state(hwnd: HWND, s: Snapshot) {
     let state_out = with_state(|st| {
         let entered_share = !st.snap.share_like() && share_like;
         st.snap = s.clone();
+        if st.close_pending && !st.snap.locked {
+            // 共享保护结束了，执行之前推迟的退出
+            st.close_pending = false;
+            tracing::info!("共享保护已结束，执行之前收到的退出请求");
+            unsafe { PostQuitMessage(0) };
+        }
         let t = tip(&st.snap);
         st.tray.update(st.snap.game(), &t);
         if share_like && !st.config.first_run_done {
@@ -482,10 +495,22 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_QUERYENDSESSION => Some(LRESULT(1)),
-        // 安装包、卸载程序（pingfeng.exe --quit）或 taskkill 不带 /F 请求退出：和托盘「退出」一样，先恢复全部
+        // taskkill 不带 /F、「一键关闭所有窗口」之类的工具发来的 WM_CLOSE：和托盘「退出」一样先恢复全部再退出。
+        // 但共享保护中不能把窗口当场放出来（打磨方案 A7）：先记下，等共享保护结束再退出
         WM_CLOSE => {
-            tracing::info!("收到退出请求");
-            unsafe { PostQuitMessage(0) };
+            let locked = with_state(|st| {
+                if st.snap.locked {
+                    st.close_pending = true;
+                }
+                st.snap.locked
+            })
+            .unwrap_or(false);
+            if locked {
+                tracing::info!("共享保护中收到退出请求（WM_CLOSE），等共享结束再退出");
+            } else {
+                tracing::info!("收到退出请求（WM_CLOSE）");
+                unsafe { PostQuitMessage(0) };
+            }
             Some(LRESULT(0))
         }
         WM_ENDSESSION => {
@@ -501,6 +526,12 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 }
                 unsafe { PostQuitMessage(0) };
             }
+            Some(LRESULT(0))
+        }
+        // 安装包、卸载程序用的 pingfeng.exe --quit：是用户自己要装 / 卸，立即恢复全部再退出
+        m if m >= 0xC000 && with_state(|st| st.quit_msg == m).unwrap_or(false) => {
+            tracing::info!("收到 --quit 退出请求");
+            unsafe { PostQuitMessage(0) };
             Some(LRESULT(0))
         }
         m if m >= 0xC000 && with_state(|st| st.taskbar_created == m).unwrap_or(false) => {

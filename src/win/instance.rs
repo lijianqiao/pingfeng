@@ -31,19 +31,26 @@ impl Drop for InstanceLock {
 // 句柄只在主线程持有和释放，跨线程移动是安全的
 unsafe impl Send for InstanceLock {}
 
-/// 让正在运行的屏风退出（安装包覆盖安装、卸载时用）：给它的隐藏主窗口发 WM_CLOSE，
+/// --quit 专用的退出消息名（RegisterWindowMessage）。不复用 WM_CLOSE：别的工具也会发 WM_CLOSE，
+/// 屏风对它在共享保护中会推迟处理（打磨方案 A7），而 --quit 是用户自己要装 / 卸，要立即退出。
+pub const QUIT_MSG: windows::core::PCWSTR = w!("Pingfeng.Quit.v1");
+
+/// 让正在运行的屏风退出（安装包覆盖安装、卸载时用）：给它的隐藏主窗口发专用退出消息，
 /// 它照托盘「退出」处理，先把藏着的窗口和声音还回去。等它退出，最多等 timeout_ms。
 /// 返回：没有在运行的 / 已退出 / 超时还没退出。
 pub fn quit_running(timeout_ms: u32) -> QuitResult {
     use windows::Win32::Foundation::{LPARAM, WAIT_OBJECT_0, WPARAM};
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetWindowThreadProcessId, PostMessageW, RegisterWindowMessageW,
+    };
     unsafe {
         let Ok(hwnd) = FindWindowW(w!("PingfengMain"), None) else { return QuitResult::NotRunning };
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let proc = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok();
-        if PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
+        let msg = RegisterWindowMessageW(QUIT_MSG);
+        if msg == 0 || PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)).is_err() {
             if let Some(p) = proc {
                 let _ = CloseHandle(p);
             }
