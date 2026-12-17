@@ -121,6 +121,9 @@ const BEAT_MS: u64 = 1_000;
 const ESCAPE_WINDOW_MS: u64 = 3_000;
 const ESCAPE_PRESSES: usize = 3;
 
+/// 「窗口找回」最多用多久以前的归档（打磨方案 B13）
+const RECOVER_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+
 /// 多久重试一次恢复未响应的窗口
 const HUNG_RETRY_MS: u64 = 2_000;
 
@@ -649,7 +652,7 @@ impl Runtime {
     /// 托盘「窗口找回」（系统设计「恢复与崩溃恢复」）：
     /// - 已清场中：等同于恢复（ToggleClear）
     /// - 其它正在保护中（预警、共享中、结束宽限期）：忽略，避免和即将执行的 release 打架
-    /// - 平时：按最近一份恢复日志（优先未完成的 recovery.journal，否则最近一份 .done）
+    /// - 平时：按最近一份恢复日志（优先未完成的 recovery.journal，否则 24 小时内最近一份 .done）
     ///   把还存在且仍不可见的窗口 SW_SHOWNA 一次，声音照日志恢复，最后发 S4 提示。
     fn recover(&mut self) {
         if self.machine.mode() == Mode::Manual {
@@ -670,7 +673,7 @@ impl Runtime {
         let (records, from_current) = if !pending.is_empty() {
             (pending, true)
         } else {
-            let done = journal::latest_done(self.journal.path())
+            let done = journal::recent_done(self.journal.path(), RECOVER_MAX_AGE)
                 .ok()
                 .flatten()
                 .and_then(|p| journal::read_all_records(&p).ok())

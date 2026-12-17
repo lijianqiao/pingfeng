@@ -273,6 +273,18 @@ pub fn read_all_records(path: &Path) -> io::Result<Pending> {
 }
 
 /// 找同目录下最近一份归档的 recovery.*.done。
+/// 最近一份归档，而且是 max_age 以内归档的（打磨方案 B13：太旧的归档里的窗口，
+/// 用户后来多半自己藏起来了，「窗口找回」不该再把它们翻出来）。
+pub fn recent_done(journal_path: &Path, max_age: std::time::Duration) -> io::Result<Option<PathBuf>> {
+    let Some(p) = latest_done(journal_path)? else { return Ok(None) };
+    let fresh = std::fs::metadata(&p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age <= max_age);
+    Ok(fresh.then_some(p))
+}
+
 pub fn latest_done(journal_path: &Path) -> io::Result<Option<PathBuf>> {
     let dir = journal_path.parent().unwrap_or(Path::new("."));
     let mut done: Vec<PathBuf> = match std::fs::read_dir(dir) {
@@ -336,6 +348,19 @@ mod tests {
         assert_eq!(p.windows.len(), 2);
         assert_eq!(p.bad_lines, 0);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recent_done_skips_old_archives() {
+        let dir = std::env::temp_dir().join("pingfeng-test-recent-done");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = dir.join("recovery.journal");
+        assert_eq!(recent_done(&journal, std::time::Duration::from_secs(60)).unwrap(), None);
+        std::fs::write(dir.join("recovery.20261217-000000-000.done"), "{}").unwrap();
+        assert!(recent_done(&journal, std::time::Duration::from_secs(60)).unwrap().is_some());
+        assert_eq!(recent_done(&journal, std::time::Duration::ZERO).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
