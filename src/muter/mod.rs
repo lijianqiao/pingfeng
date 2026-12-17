@@ -61,14 +61,18 @@ fn pwstr_take(p: PWSTR) -> String {
     }
 }
 
+/// 所有活动的输出设备（扬声器、耳机、蓝牙）。调用线程必须已初始化 COM。
+fn output_devices() -> windows::core::Result<IMMDeviceCollection> {
+    unsafe {
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            .and_then(|en| en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE))
+    }
+}
+
 /// 枚举所有活动输出设备上的音频会话。调用线程必须已初始化 COM。
 fn scan() -> Vec<Session> {
     let mut out = Vec::new();
-    let devices = unsafe {
-        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            .and_then(|en| en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE))
-    };
-    let devices = match devices {
+    let devices = match output_devices() {
         Ok(d) => d,
         Err(e) => {
             tracing::warn!("枚举音频设备失败：{e}");
@@ -150,11 +154,7 @@ impl Watch {
     /// 重新在所有活动输出设备上注册（开始保护时调，顺便覆盖新插上的设备）。
     fn refresh(&mut self, tx: &Sender<NewSession>) {
         self.clear();
-        let devices = unsafe {
-            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                .and_then(|en| en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE))
-        };
-        let Ok(devices) = devices else { return };
+        let Ok(devices) = output_devices() else { return };
         let count = unsafe { devices.GetCount() }.unwrap_or(0);
         for i in 0..count {
             let r: windows::core::Result<()> = unsafe {

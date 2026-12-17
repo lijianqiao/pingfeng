@@ -251,6 +251,25 @@ pub fn restore_active(rec: &WindowRecord) -> RestoreResult {
     RestoreResult::Restored
 }
 
+/// 按恢复日志逆序恢复一批窗口（崩溃恢复、看门狗共用），复核后返回（恢复了，已关闭，仍不可见或未响应）。
+pub fn restore_logged(recs: &[WindowRecord]) -> (usize, usize, usize) {
+    let order: Vec<&WindowRecord> = recs.iter().rev().filter(|r| r.kind.restorable()).collect();
+    let mut results: Vec<RestoreResult> = order.iter().map(|r| restore(r)).collect();
+    verify_restored(&order, &mut results);
+    let (mut ok, mut gone, mut still) = (0, 0, 0);
+    for (rec, r) in order.iter().zip(results) {
+        match r {
+            RestoreResult::Restored => ok += 1,
+            RestoreResult::Gone => gone += 1,
+            RestoreResult::StillHidden | RestoreResult::Hung => {
+                still += 1;
+                tracing::warn!("{}（0x{:X}）没能恢复：{r:?}", rec.exe, rec.hwnd);
+            }
+        }
+    }
+    (ok, gone, still)
+}
+
 /// 一批恢复之后复核：标成 Restored 的，等一会儿还不可见的改成 StillHidden。
 pub fn verify_restored(recs: &[&WindowRecord], results: &mut [RestoreResult]) {
     let idx: Vec<usize> = (0..results.len()).filter(|&i| results[i] == RestoreResult::Restored).collect();

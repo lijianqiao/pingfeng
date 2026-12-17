@@ -10,11 +10,10 @@
 
 use std::collections::HashMap;
 
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, EnumWindows,
+    EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW,
 };
-use windows::core::BOOL;
 
 use crate::core::machine::Input;
 use crate::store::rules::{Rules, class_matches};
@@ -108,15 +107,7 @@ impl ShareDetector {
 
     /// 启动时已经在共享了（比如屏风是开会途中才打开的）：扫一遍现有窗口，补发「共享开始」。
     pub fn initial_scan(&mut self, rules: &Rules, classifier: &mut Classifier) -> Vec<Input> {
-        let mut all: Vec<HWND> = Vec::new();
-        unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
-            let v = unsafe { &mut *(lp.0 as *mut Vec<HWND>) };
-            v.push(hwnd);
-            BOOL(1)
-        }
-        unsafe {
-            let _ = EnumWindows(Some(cb), LPARAM(&mut all as *mut Vec<HWND> as isize));
-        }
+        let all = crate::guard::window::top_windows();
         let mut out = Vec::new();
         let pids: Vec<u32> = all.iter().map(|&h| win::window_pid(h)).collect();
         let infos = classifier.get_many(&pids);

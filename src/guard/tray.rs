@@ -19,14 +19,13 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 use windows::Win32::UI::Shell::{
     NIF_STATE, NIM_MODIFY, NIS_HIDDEN, NOTIFY_ICON_STATE, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
     Shell_NotifyIconGetRect, Shell_NotifyIconW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, FindWindowExW, HWND_MESSAGE};
-use windows::core::BOOL;
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, HWND_MESSAGE};
 
 use crate::core::{Event, Shared};
 use crate::store::journal::TrayRecord;
@@ -82,15 +81,9 @@ pub fn restore_records(recs: &[TrayRecord]) -> usize {
 
 /// 顶层窗口和消息窗口（托盘图标常挂在隐藏窗口或消息窗口上）。
 fn all_windows() -> Vec<(HWND, bool)> {
-    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
-        let v = unsafe { &mut *(lp.0 as *mut Vec<HWND>) };
-        v.push(h);
-        BOOL(1)
-    }
-    let mut top: Vec<HWND> = Vec::new();
+    let top = super::window::top_windows();
     let mut all: Vec<(HWND, bool)> = Vec::new();
     unsafe {
-        let _ = EnumWindows(Some(cb), LPARAM(&mut top as *mut Vec<HWND> as isize));
         let mut prev = None;
         while let Ok(h) = FindWindowExW(Some(HWND_MESSAGE), prev, None, None) {
             if h.is_invalid() {

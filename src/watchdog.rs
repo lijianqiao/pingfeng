@@ -147,12 +147,7 @@ fn force_release(hb: &Heartbeat) {
         return;
     }
     let unmuted = crate::muter::restore_records(&pending.audio);
-    let mut shown = 0;
-    for rec in pending.windows.iter().rev().filter(|r| r.kind.restorable()) {
-        if window::restore(rec) == window::RestoreResult::Restored {
-            shown += 1;
-        }
-    }
+    let (shown, _, _) = window::restore_logged(&pending.windows);
     let trays = tray::restore_records(&pending.trays);
     tracing::warn!("主进程没有响应，看门狗按恢复日志恢复了 {shown} 个窗口、{unmuted} 路声音、{trays} 个托盘图标");
 }

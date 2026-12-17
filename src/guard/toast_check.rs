@@ -123,11 +123,16 @@ fn run(shared: &Shared, rx: &Receiver<u64>) {
             continue;
         }
         tracing::debug!("横幅来源 {senders:?} 不是勾选的程序，放回");
-        shared.pass_toast(hwnd, PASS_MS);
-        unsafe {
-            let _ = ShowWindow(win::hwnd_of(hwnd), SW_SHOWNA);
-        }
+        show_back(shared, hwnd);
         watch(shared, r, rx, hwnd);
+    }
+}
+
+/// 把横幅放回去：先给快路径记放行标记，免得它一露头又被藏掉。
+fn show_back(shared: &Shared, hwnd: u64) {
+    shared.pass_toast(hwnd, PASS_MS);
+    unsafe {
+        let _ = ShowWindow(win::hwnd_of(hwnd), SW_SHOWNA);
     }
 }
 
@@ -143,10 +148,7 @@ fn watch(shared: &Shared, r: &Reader, rx: &Receiver<u64>, hwnd: u64) {
                 if senders.is_empty() || senders.iter().any(|s| shared.toast_app_selected(s)) {
                     return;
                 }
-                shared.pass_toast(hwnd, PASS_MS);
-                unsafe {
-                    let _ = ShowWindow(win::hwnd_of(hwnd), SW_SHOWNA);
-                }
+                show_back(shared, hwnd);
                 continue;
             }
             Ok(_) | Err(TryRecvError::Empty) => {}
