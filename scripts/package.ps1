@@ -4,17 +4,30 @@
 #   .\scripts\package.ps1                 编译并打两个包
 #   .\scripts\package.ps1 -SkipBuild      用现有的 target\release\pingfeng.exe 打包
 #   .\scripts\package.ps1 -Makensis 路径   指定 makensis.exe（默认找 PATH、环境变量 NSIS_HOME、注册表）
+#   .\scripts\package.ps1 -Version 0.1.1   发布新版本：先把 Cargo.toml 的版本号改成它，再编译打包（之后提交、打 v0.1.1 标签）
 # 不签名（系统设计「工程结构、依赖、构建发布 · 安装包」）。
 
 param(
     [switch]$SkipBuild,
-    [string]$Makensis
+    [string]$Makensis,
+    [string]$Version
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
+if ($Version) {
+    if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "版本号要写成 X.Y.Z：$Version" }
+    $toml = Join-Path $root 'Cargo.toml'
+    $text = [IO.File]::ReadAllText($toml)
+    $re = [regex]'(?m)^version\s*=\s*"[^"]+"'
+    $text = $re.Replace($text, "version = `"$Version`"", 1)
+    [IO.File]::WriteAllText($toml, $text, (New-Object System.Text.UTF8Encoding $false))
+    Write-Host "Cargo.toml 版本号改成 $Version"
+    # 顺便更新 Cargo.lock 里本包的版本号
+    cargo metadata --format-version 1 --no-deps *> $null
+}
 $m = Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
 if (-not $m) { throw 'Cargo.toml 里没找到 version' }
 $version = $m.Matches[0].Groups[1].Value
