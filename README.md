@@ -70,6 +70,7 @@ cargo build --release
 .\target\release\pingfeng.exe --console   # 同时开一个控制台看日志（排查用）
 .\target\release\pingfeng.exe --recover   # 只按恢复日志找回窗口和声音，然后退出
 .\target\release\pingfeng.exe --quit      # 让正在运行的屏风先恢复全部再退出（安装包用）
+.\target\release\pingfeng.exe --diag      # 生成排查包（反馈问题时附上；不含窗口标题和关键词内容）
 ```
 
 - 托盘图标（薄荷绿三折屏风，游戏模式时变灰）：左键打开弹窗（清场、快捷开关、窗口找回、游戏模式），右键打开菜单（窗口找回、游戏模式、设置、退出）

@@ -2,7 +2,7 @@
 //!
 //! 线程：主线程（托盘、热键、界面）、core、音频、钩子、意图（鼠标），见 AGENTS.md「线程模型」。
 //! 参数：--recover 只按恢复日志恢复一次然后退出；--console 开一个控制台看日志；--quit 让正在运行的屏风退出；
-//! --watchdog <pid> 是主进程自己拉起看门狗时用的（见 watchdog.rs）。
+//! --watchdog <pid> 是主进程自己拉起看门狗时用的（见 watchdog.rs）；--diag 生成排查包（见 diag.rs）。
 //! v0.3 起是 Windows 子系统程序，不弹控制台（控制台会出现在共享画面里）。
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -10,6 +10,8 @@
 mod core;
 #[cfg(windows)]
 mod detector;
+#[cfg(windows)]
+mod diag;
 #[cfg(windows)]
 mod guard;
 mod logging;
@@ -71,6 +73,29 @@ fn run() -> anyhow::Result<()> {
     }
     let _log_guard = logging::init(&paths::logs_dir(), console, "pingfeng")?;
     let recover_only = std::env::args().any(|a| a == "--recover");
+    if std::env::args().any(|a| a == "--diag") {
+        let msg = match diag::write() {
+            Ok(p) => {
+                tracing::info!("排查包已生成：{}", p.display());
+                format!("排查包已生成：\n{}\n\n反馈问题时附上这个文件就行（不含窗口标题和关键词内容）。", p.display())
+            }
+            Err(e) => format!("生成排查包失败：{e:#}"),
+        };
+        if console {
+            println!("{msg}");
+        } else {
+            let text = windows::core::HSTRING::from(msg);
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                    None,
+                    &text,
+                    windows::core::w!("屏风"),
+                    windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
+                );
+            }
+        }
+        return Ok(());
+    }
     if std::env::args().any(|a| a == "--quit") {
         // 安装包覆盖安装、卸载前用：让正在运行的屏风先恢复全部再退出
         let r = win::instance::quit_running(10_000);
