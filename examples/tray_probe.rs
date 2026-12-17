@@ -9,6 +9,9 @@
 //! 藏：Shell_NotifyIcon(NIM_MODIFY, NIF_STATE, NIS_HIDDEN)；放回：dwState = 0。
 
 #[cfg(windows)]
+mod common;
+
+#[cfg(windows)]
 fn main() {
     imp::main();
 }
@@ -18,56 +21,19 @@ fn main() {}
 
 #[cfg(windows)]
 mod imp {
+    use crate::common::{class_of as class, pid_of, pids_of, top_and_message_windows};
     use std::time::{Duration, Instant};
 
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-    };
+    use windows::Win32::Foundation::{HWND, LPARAM};
+
     use windows::Win32::UI::Shell::{
         NIF_STATE, NIM_MODIFY, NIS_HIDDEN, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect,
         Shell_NotifyIconW,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowThreadProcessId,
-        HWND_MESSAGE,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, FindWindowW};
     use windows::core::{BOOL, w};
 
     const MAX_ID: u32 = 2048;
-
-    fn class(h: HWND) -> String {
-        let mut buf = [0u16; 128];
-        let n = unsafe { GetClassNameW(h, &mut buf) };
-        String::from_utf16_lossy(&buf[..n.max(0) as usize])
-    }
-
-    fn pids_of(exe: &str) -> Vec<u32> {
-        let mut out = Vec::new();
-        unsafe {
-            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
-            let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            if Process32FirstW(snap, &mut e).is_ok() {
-                loop {
-                    let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-                    if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case(exe) {
-                        out.push(e.th32ProcessID);
-                    }
-                    if Process32NextW(snap, &mut e).is_err() {
-                        break;
-                    }
-                }
-            }
-            let _ = CloseHandle(snap);
-        }
-        out
-    }
-
-    fn pid_of(h: HWND) -> u32 {
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-        pid
-    }
 
     unsafe extern "system" fn collect(h: HWND, l: LPARAM) -> BOOL {
         let v = unsafe { &mut *(l.0 as *mut Vec<HWND>) };
@@ -76,21 +42,7 @@ mod imp {
     }
 
     fn windows_of(pids: &[u32]) -> Vec<HWND> {
-        let mut all: Vec<HWND> = Vec::new();
-        unsafe {
-            let _ = EnumWindows(Some(collect), LPARAM(&mut all as *mut _ as isize));
-            let mut prev = None;
-            loop {
-                match FindWindowExW(Some(HWND_MESSAGE), prev, None, None) {
-                    Ok(h) if !h.is_invalid() => {
-                        all.push(h);
-                        prev = Some(h);
-                    }
-                    _ => break,
-                }
-            }
-        }
-        all.into_iter().filter(|&h| pids.contains(&pid_of(h))).collect()
+        top_and_message_windows().into_iter().filter(|&h| pids.contains(&pid_of(h))).collect()
     }
 
     fn icon_exists(h: HWND, id: u32) -> bool {

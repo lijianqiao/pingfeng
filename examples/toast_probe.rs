@@ -16,6 +16,9 @@
 //! 隐私：只有 --exe 指定的系统进程才记录窗口标题，其它窗口只记进程名和类名。
 //! 程序结束时不会把藏掉的横幅再显示出来（过期的通知再弹出来反而奇怪）。
 
+#[cfg(windows)]
+mod common;
+
 #[cfg(not(windows))]
 fn main() {
     eprintln!("只支持 Windows");
@@ -28,6 +31,14 @@ fn main() {
 
 #[cfg(windows)]
 mod probe {
+    use crate::common::{
+        class_of as class_name, cloaked, ex_style, pid_of, rect_of as rect, title_of as title, visible,
+    };
+
+    fn exe_name(pid: u32) -> String {
+        crate::common::exe_of_pid(pid).unwrap_or_else(|| "?".into())
+    }
+
     use std::cell::RefCell;
     use std::collections::{HashMap, VecDeque};
     use std::fs::File;
@@ -35,26 +46,22 @@ mod probe {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
 
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
-    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     use windows::Win32::System::Console::SetConsoleCtrlHandler;
     use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount};
-    use windows::Win32::System::Threading::{
-        GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
-    };
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
     use windows::Win32::UI::WindowsAndMessaging::{
         CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
         EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EnumWindows,
-        GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetMessageW, GetWindowLongW, GetWindowRect,
-        GetWindowThreadProcessId, HWND_TOP, InternalGetWindowText, IsWindow, IsWindowVisible, MSG, OBJID_WINDOW,
-        PostThreadMessageW, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
-        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
+        GA_ROOT, GetAncestor, GetMessageW, HWND_TOP, IsWindow, MSG, OBJID_WINDOW, PostThreadMessageW, SW_HIDE,
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS, WM_QUIT,
     };
-    use windows::core::{BOOL, PWSTR};
+    use windows::core::BOOL;
 
     static MAIN_TID: AtomicU32 = AtomicU32::new(0);
 
@@ -94,67 +101,6 @@ mod probe {
     fn clock() -> String {
         let t = unsafe { GetLocalTime() };
         format!("{:02}:{:02}:{:02}.{:03}", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds)
-    }
-
-    fn exe_name(pid: u32) -> String {
-        unsafe {
-            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-                return String::from("?");
-            };
-            let mut buf = [0u16; 1024];
-            let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-            let _ = CloseHandle(h);
-            if !ok {
-                return String::from("?");
-            }
-            let full = String::from_utf16_lossy(&buf[..len as usize]);
-            full.rsplit('\\').next().unwrap_or(&full).to_string()
-        }
-    }
-
-    fn pid_of(hwnd: HWND) -> u32 {
-        let mut pid = 0u32;
-        unsafe {
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        }
-        pid
-    }
-
-    fn class_name(hwnd: HWND) -> String {
-        let mut buf = [0u16; 256];
-        let n = unsafe { GetClassNameW(hwnd, &mut buf) };
-        String::from_utf16_lossy(&buf[..n.max(0) as usize])
-    }
-
-    fn title(hwnd: HWND) -> String {
-        let mut buf = [0u16; 512];
-        let n = unsafe { InternalGetWindowText(hwnd, &mut buf) };
-        String::from_utf16_lossy(&buf[..n.max(0) as usize])
-    }
-
-    fn rect(hwnd: HWND) -> RECT {
-        let mut r = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(hwnd, &mut r);
-        }
-        r
-    }
-
-    fn visible(hwnd: HWND) -> bool {
-        unsafe { IsWindowVisible(hwnd).as_bool() }
-    }
-
-    fn cloaked(hwnd: HWND) -> u32 {
-        let mut v: u32 = 0;
-        unsafe {
-            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4);
-        }
-        v
-    }
-
-    fn ex_style(hwnd: HWND) -> u32 {
-        unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 }
     }
 
     /// 横幅候选：可见、没被云隐、在所在屏幕工作区的右下四分之一、不大（排除通知中心那种整列面板）。

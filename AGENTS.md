@@ -26,6 +26,7 @@
 ```
 build.rs              把 assets/pingfeng.manifest 嵌进 exe（MSVC）
 installer/            NSIS 安装包脚本（pingfeng.nsi）、便携版使用说明（portable-readme.txt）
+examples/             验证程序和性能基准（examples/common/ 是它们共用的 Win32 小工具）
 scripts/              package.ps1：编译发布版，打安装包和便携版 zip
 assets/               manifest、exe 图标 pingfeng.ico（cargo run --example make_icon 生成）和 pingfeng.rc
 rules/default.json    默认识别规则，编译进 exe；可被 %LOCALAPPDATA%\Pingfeng\rules.json 覆盖

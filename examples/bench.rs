@@ -6,6 +6,9 @@
 //!
 //! 只读系统信息，不改任何窗口和设置。
 
+#[cfg(windows)]
+mod common;
+
 #[cfg(not(windows))]
 fn main() {}
 
@@ -13,16 +16,15 @@ fn main() {}
 fn main() {
     use std::time::Instant;
 
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
     use windows::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowRect, GetWindowThreadProcessId, InternalGetWindowText, IsWindowVisible,
+        GetWindowRect, GetWindowThreadProcessId, InternalGetWindowText, IsWindowVisible,
     };
-    use windows::core::BOOL;
 
     fn snapshot() -> usize {
         let mut n = 0;
@@ -42,18 +44,6 @@ fn main() {
         n
     }
 
-    fn windows() -> Vec<HWND> {
-        unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
-            unsafe { (*(lp.0 as *mut Vec<HWND>)).push(h) };
-            BOOL(1)
-        }
-        let mut v = Vec::new();
-        unsafe {
-            let _ = EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize));
-        }
-        v
-    }
-
     let per = |t: Instant, n: usize| t.elapsed().as_secs_f64() * 1000.0 / n as f64;
 
     let t = Instant::now();
@@ -66,7 +56,7 @@ fn main() {
     let t = Instant::now();
     let mut wins = Vec::new();
     for _ in 0..20 {
-        wins = windows();
+        wins = common::top_windows();
     }
     println!("EnumWindows（{} 个顶层窗口）：{:.3} ms/次", wins.len(), per(t, 20));
 

@@ -8,6 +8,9 @@
 //! 同时写到 target/share_watch.log。
 
 #[cfg(windows)]
+mod common;
+
+#[cfg(windows)]
 fn main() {
     imp::main();
 }
@@ -17,21 +20,20 @@ fn main() {}
 
 #[cfg(windows)]
 mod imp {
+    use crate::common::process_table as snapshot;
     use std::collections::{HashMap, HashSet};
     use std::fs::File;
     use std::io::Write;
     use std::sync::Mutex;
     use std::time::Instant;
 
-    use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-    };
+    use windows::Win32::Foundation::{HWND, RECT};
+
     use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, GWL_EXSTYLE,
-        GWL_STYLE, GetClassNameW, GetMessageW, GetParent, GetWindowLongW, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindowVisible, MSG, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        GWL_STYLE, GetMessageW, GetParent, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+        MSG, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     };
 
     struct State {
@@ -58,25 +60,6 @@ mod imp {
         }
     }
 
-    fn snapshot() -> HashMap<u32, (u32, String)> {
-        let mut out = HashMap::new();
-        unsafe {
-            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
-            let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            if Process32FirstW(snap, &mut e).is_ok() {
-                loop {
-                    let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-                    out.insert(e.th32ProcessID, (e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..n])));
-                    if Process32NextW(snap, &mut e).is_err() {
-                        break;
-                    }
-                }
-            }
-            let _ = CloseHandle(snap);
-        }
-        out
-    }
-
     /// exe 名含关键字的进程，加上它们的子孙进程。
     fn targets(keys: &[String]) -> HashMap<u32, String> {
         let table = snapshot();
@@ -100,9 +83,7 @@ mod imp {
     }
 
     fn text(h: HWND, class: bool) -> String {
-        let mut buf = [0u16; 256];
-        let n = unsafe { if class { GetClassNameW(h, &mut buf) } else { GetWindowTextW(h, &mut buf) } };
-        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+        if class { crate::common::class_of(h) } else { crate::common::title_of(h) }
     }
 
     unsafe extern "system" fn on_event(

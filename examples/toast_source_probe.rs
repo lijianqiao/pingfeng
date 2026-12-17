@@ -13,6 +13,9 @@
 //! 隐私：只打印来源程序的显示名和 AUMID，不打印通知内容。
 
 #[cfg(windows)]
+mod common;
+
+#[cfg(windows)]
 fn main() -> windows::core::Result<()> {
     imp::main()
 }
@@ -22,6 +25,12 @@ fn main() {}
 
 #[cfg(windows)]
 mod imp {
+    use crate::common::class_of;
+
+    fn exe_of(hwnd: HWND) -> String {
+        crate::common::exe_of_pid(crate::common::pid_of(hwnd)).unwrap_or_default()
+    }
+
     use std::sync::OnceLock;
     use std::sync::mpsc::{Sender, channel};
     use std::time::{Duration, Instant};
@@ -29,17 +38,15 @@ mod imp {
     use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
     use windows::UI::Notifications::{NotificationKinds, UserNotification, UserNotificationChangedEventArgs};
-    use windows::Win32::Foundation::{CloseHandle, HWND};
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    };
+
     use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, EVENT_OBJECT_UNCLOAKED, GetClassNameW, GetWindowThreadProcessId, MSG, PM_REMOVE,
-        PeekMessageW, SW_HIDE, SW_SHOWNA, ShowWindow, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        DispatchMessageW, EVENT_OBJECT_UNCLOAKED, MSG, PM_REMOVE, PeekMessageW, SW_HIDE, SW_SHOWNA, ShowWindow,
+        TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     };
-    use windows::core::{PWSTR, Result};
+    use windows::core::Result;
 
     static T0: OnceLock<Instant> = OnceLock::new();
     static HIDE: OnceLock<Option<String>> = OnceLock::new();
@@ -47,31 +54,6 @@ mod imp {
 
     fn ms() -> f64 {
         T0.get().unwrap().elapsed().as_secs_f64() * 1000.0
-    }
-
-    fn exe_of(hwnd: HWND) -> String {
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
-            return String::new();
-        };
-        let mut buf = [0u16; 520];
-        let mut n = buf.len() as u32;
-        let ok = unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n) };
-        unsafe {
-            let _ = CloseHandle(h);
-        }
-        if ok.is_err() {
-            return String::new();
-        }
-        let p = String::from_utf16_lossy(&buf[..n as usize]);
-        p.rsplit('\\').next().unwrap_or_default().to_string()
-    }
-
-    fn class_of(hwnd: HWND) -> String {
-        let mut buf = [0u16; 256];
-        let n = unsafe { GetClassNameW(hwnd, &mut buf) };
-        String::from_utf16_lossy(&buf[..n.max(0) as usize])
     }
 
     unsafe extern "system" fn on_event(
