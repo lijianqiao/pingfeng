@@ -18,6 +18,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: 测试
         run: cargo test
+      - name: 安装 NSIS
+        shell: pwsh
+        run: choco install nsis -y
       - name: 打包（安装包 + 便携版）
         shell: pwsh
         run: ./scripts/package.ps1
