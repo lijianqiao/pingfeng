@@ -12,31 +12,25 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::{ID2D1HwndRenderTarget, ID2D1RenderTarget};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::Graphics::Imaging::IWICBitmapSource;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, GetClientRect, HICON, HTCAPTION, HTCLIENT, ICON_BIG,
-    ICON_SMALL, IDC_HAND, KillTimer, LoadCursorW, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_CLOSE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
-    WM_SETICON, WM_SIZE, WM_TIMER, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    DestroyIcon, DestroyWindow, HICON, KillTimer, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER,
 };
 use windows::core::{PCWSTR, Result, w};
 use windows_numerics::Matrix3x2;
 
 use super::gfx::{self, Gfx, R, theme};
+use super::host::{self, WM_MOUSELEAVE};
 use super::icons;
 use super::layer;
 use super::settings;
 use super::settings_pages::draw_app_icon;
-use super::tray;
 use super::widgets::{self, KEYCAP_H, LIST_ROW_H, ScrollView, TOGGLE_H, TOGGLE_W, ToggleAnims};
 use crate::core::Snapshot;
 use crate::core::machine::Mode;
@@ -46,7 +40,6 @@ use crate::win;
 
 const CLASS: PCWSTR = w!("PingfengOnboarding");
 const TIMER_ANIM: usize = 1;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 
 pub(super) const WIN_W: f32 = 520.0;
 pub(super) const WIN_H: f32 = 488.0;
@@ -208,59 +201,9 @@ pub fn on_state(snap: &Snapshot) {
 fn build(config: Config, base_rules: Rules) -> Result<State> {
     layer::register(CLASS, Some(wndproc));
     let g = gfx::get()?;
-    let (work, init_dpi) = layer::popup_monitor(false);
-    let k = init_dpi / 96.0;
-    let w_px = (WIN_W * k).round() as i32;
-    let h_px = (WIN_H * k).round() as i32;
-    let x = work.left + ((work.right - work.left) - w_px) / 2;
-    let y = work.top + ((work.bottom - work.top) - h_px) / 2;
-
-    let (hwnd, icon, dpi, mica) = unsafe {
-        let inst = GetModuleHandleW(None)?;
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(WS_EX_APPWINDOW.0),
-            CLASS,
-            w!("屏风"),
-            WS_POPUP | WS_CLIPCHILDREN | WS_MINIMIZEBOX | WS_SYSMENU,
-            x,
-            y,
-            w_px,
-            h_px,
-            None,
-            None,
-            Some(inst.into()),
-            None,
-        )?;
-        let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-        // 首次引导没有系统 EDIT 子控件，整窗可用云母
-        let full = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-        let mica = layer::apply_window_chrome(hwnd, Some(full));
-        let icon = tray::app_hicon(&super::app_icon::NORMAL);
-        if let Some(ic) = icon {
-            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(ic.0 as isize)));
-            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(ic.0 as isize)));
-        }
-        (hwnd, icon, dpi, mica)
-    };
-
-    let mut rc = RECT::default();
-    unsafe {
-        let _ = GetClientRect(hwnd, &mut rc);
-    }
-    let rt =
-        match g.create_hwnd_rt(hwnd, (rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32, dpi, mica)
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                unsafe {
-                    if let Some(ic) = icon {
-                        let _ = DestroyIcon(ic);
-                    }
-                    let _ = DestroyWindow(hwnd);
-                }
-                return Err(e);
-            }
-        };
+    // 首次引导没有系统 EDIT 子控件，整窗可用云母
+    let full = |_dpi: f32| MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+    let host::Framed { hwnd, icon, dpi, mica, rt } = host::create_framed(&g, CLASS, w!("屏风"), (WIN_W, WIN_H), full)?;
     let app_icons = settings::load_app_icons(&g, &base_rules, &config, (32.0 * dpi / 96.0).round() as u32);
 
     Ok(State {
@@ -656,10 +599,6 @@ fn render(st: &mut State) -> bool {
     }
 }
 
-fn dip(px: i32, dpi: f32) -> f32 {
-    px as f32 * 96.0 / dpi
-}
-
 enum Action {
     Invalidate,
     MoveWindow(RECT),
@@ -668,19 +607,11 @@ enum Action {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(hwnd, msg, wp, lp)));
-    match r {
-        Ok(Some(v)) => v,
-        Ok(None) => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
-        Err(_) => {
-            close_silent();
-            LRESULT(0)
-        }
-    }
+    host::guarded(hwnd, msg, wp, lp, handle, close_silent)
 }
 
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-    let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+    let (x, y) = host::mouse_xy(lp);
     let mut actions: Vec<Action> = Vec::new();
     let res = STATE.with(|s| {
         let mut b = s.try_borrow_mut().ok()?;
@@ -708,14 +639,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 Some(LRESULT(0))
             }
             WM_SIZE => {
-                let mut rc = RECT::default();
-                unsafe {
-                    let _ = GetClientRect(hwnd, &mut rc);
-                    let _ = st.rt.Resize(&D2D_SIZE_U {
-                        width: (rc.right - rc.left).max(1) as u32,
-                        height: (rc.bottom - rc.top).max(1) as u32,
-                    });
-                }
+                host::resize_rt(hwnd, &st.rt);
                 actions.push(Action::Invalidate);
                 Some(LRESULT(0))
             }
@@ -727,32 +651,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 actions.push(Action::Invalidate);
                 Some(LRESULT(0))
             }
-            WM_NCHITTEST => {
-                let mut pt = POINT { x, y };
-                unsafe {
-                    let _ = ScreenToClient(hwnd, &mut pt);
-                }
-                let (dx, dy) = (dip(pt.x, st.dpi), dip(pt.y, st.dpi));
-                if (0.0..TITLE_H).contains(&dy) && (0.0..WIN_W - 46.0).contains(&dx) {
-                    return Some(LRESULT(HTCAPTION as isize));
-                }
-                Some(LRESULT(HTCLIENT as isize))
-            }
+            // 标题栏（关闭按钮以外）支持拖动窗口
+            WM_NCHITTEST => Some(host::caption_hit(hwnd, lp, st.dpi, WIN_W, TITLE_H, 46.0)),
             WM_MOUSEMOVE => {
-                if !st.tracking {
-                    let mut t = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut t);
-                    }
-                    st.tracking = true;
-                }
-                let h =
-                    st.hits.iter().find(|(r, _)| r.contains(dip(x, st.dpi), dip(y, st.dpi))).map(|(_, t)| t.clone());
+                host::track_leave(hwnd, &mut st.tracking);
+                let h = host::hit(&st.hits, host::dip(x, st.dpi), host::dip(y, st.dpi));
                 if h != st.hover {
                     st.hover = h;
                     actions.push(Action::Invalidate);
@@ -770,10 +673,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             WM_SETCURSOR => {
                 if st.hover.is_some() {
-                    unsafe {
-                        SetCursor(LoadCursorW(None, IDC_HAND).ok());
-                    }
-                    return Some(LRESULT(1));
+                    return Some(host::hand_cursor());
                 }
                 None
             }
@@ -785,13 +685,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
-                st.pressed =
-                    st.hits.iter().find(|(r, _)| r.contains(dip(x, st.dpi), dip(y, st.dpi))).map(|(_, t)| t.clone());
+                st.pressed = host::hit(&st.hits, host::dip(x, st.dpi), host::dip(y, st.dpi));
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
-                let hit =
-                    st.hits.iter().find(|(r, _)| r.contains(dip(x, st.dpi), dip(y, st.dpi))).map(|(_, t)| t.clone());
+                let hit = host::hit(&st.hits, host::dip(x, st.dpi), host::dip(y, st.dpi));
                 if let Some(h) = hit
                     && st.pressed.take().as_ref() == Some(&h)
                 {

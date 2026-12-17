@@ -117,7 +117,10 @@ pub fn shrink_memory() -> (usize, usize) {
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
     let private = || unsafe {
-        let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+        let mut c = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
         let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut _, c.cb);
         c.PrivateUsage
     };
@@ -131,7 +134,11 @@ pub fn shrink_memory() -> (usize, usize) {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
     let after = private();
-    tracing::info!("界面已关闭，收缩内存：私有内存 {:.1} MB → {:.1} MB", before as f64 / 1048576.0, after as f64 / 1048576.0);
+    tracing::info!(
+        "界面已关闭，收缩内存：私有内存 {:.1} MB → {:.1} MB",
+        before as f64 / 1048576.0,
+        after as f64 / 1048576.0
+    );
     (before, after)
 }
 

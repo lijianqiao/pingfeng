@@ -13,15 +13,16 @@ use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, HTCLIENT, HTTRANSPARENT, IDC_HAND, KillTimer, LoadCursorW, SetCursor, SetTimer, WA_INACTIVE,
-    WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR, WM_TIMER,
+    HTCLIENT, HTTRANSPARENT, KillTimer, SetTimer, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR, WM_TIMER,
 };
 use windows::core::{Result, w};
 
 use super::anim::{self, POP, Tween};
 use super::gfx::{self, Gfx, R, SHADOW_POPUP, theme};
+use super::host::{self, WM_MOUSELEAVE};
 use super::icons;
 use super::layer::{self, Layer};
 use super::widgets::QuickTile;
@@ -32,7 +33,6 @@ use crate::win;
 
 const CLASS: windows::core::PCWSTR = w!("PingfengTrayPopup");
 const TIMER_ANIM: usize = 1;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 const POP_MS: u64 = 320;
 
 pub(super) const WIDTH: f32 = 320.0;
@@ -383,20 +383,12 @@ enum Action {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(hwnd, msg, wp, lp)));
-    match r {
-        Ok(Some(v)) => v,
-        Ok(None) => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
-        Err(_) => {
-            close();
-            LRESULT(0)
-        }
-    }
+    host::guarded(hwnd, msg, wp, lp, handle, close)
 }
 
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     let now = win::now_ms();
-    let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+    let (x, y) = host::mouse_xy(lp);
     let mut action = Action::None;
     let res = STATE.with(|s| {
         let mut b = s.try_borrow_mut().ok()?;
@@ -432,18 +424,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 Some(LRESULT(if inside { HTCLIENT as isize } else { HTTRANSPARENT as isize }))
             }
             WM_MOUSEMOVE => {
-                if !st.tracking {
-                    let mut t = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut t);
-                    }
-                    st.tracking = true;
-                }
+                host::track_leave(hwnd, &mut st.tracking);
                 let (_, hit) = st.layout.hit(st.layer.dip(x), st.layer.dip(y), &st.snap);
                 if hit != st.hover {
                     st.hover = hit;
@@ -460,10 +441,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             WM_SETCURSOR => {
                 if st.hover.is_some() {
-                    unsafe {
-                        SetCursor(LoadCursorW(None, IDC_HAND).ok());
-                    }
-                    return Some(LRESULT(1));
+                    return Some(host::hand_cursor());
                 }
                 None
             }

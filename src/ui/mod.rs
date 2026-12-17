@@ -10,6 +10,7 @@
 mod anim;
 pub mod app_icon;
 mod gfx;
+mod host;
 mod icons;
 mod layer;
 mod menu;

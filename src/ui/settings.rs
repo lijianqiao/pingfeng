@@ -11,40 +11,35 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
 use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject,
-    EndPaint, FF_SWISS, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, ScreenToClient,
-    SetBkColor, SetTextColor,
+    EndPaint, FF_SWISS, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SetBkColor,
+    SetTextColor,
 };
 use windows::Win32::Graphics::Imaging::IWICBitmapSource;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU,
-    VK_RETURN, VK_RWIN, VK_SHIFT,
+    GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, ES_AUTOHSCROLL, ES_LEFT,
-    GWLP_WNDPROC, GetClientRect, GetWindowTextLengthW, GetWindowTextW, HICON, HTCAPTION, HTCLIENT, ICON_BIG,
-    ICON_SMALL, IDC_HAND, KillTimer, LoadCursorW, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_CTLCOLOREDIT, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN,
-    WM_TIMER, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    CallWindowProcW, CreateWindowExW, DestroyIcon, DestroyWindow, ES_AUTOHSCROLL, ES_LEFT, GWLP_WNDPROC, GetClientRect,
+    GetWindowTextLengthW, GetWindowTextW, HICON, KillTimer, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDPROC, WS_CHILD,
 };
 use windows::core::{PCWSTR, Result, w};
 
 use super::gfx::{self, Gfx, R};
+use super::host::{self, WM_MOUSELEAVE};
 use super::layer;
 use super::picker::{self, Purpose};
 use super::settings_pages::{self, HitTarget, KwPreview, SIDEBAR_W, TITLE_H, Tab, View, WIN_H, WIN_W};
-use super::tray;
 use super::widgets::{ScrollView, ToggleAnims};
 use crate::core::Snapshot;
 use crate::guard::window;
@@ -56,7 +51,6 @@ const CLASS: PCWSTR = w!("PingfengSettings");
 const TIMER_ANIM: usize = 1;
 /// 标题关键词页的实时预览，每秒刷新
 const TIMER_PREVIEW: usize = 2;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_KW_COMMIT: u32 = WM_APP + 20;
 const WM_KW_CANCEL: u32 = WM_APP + 21;
 /// 查通知中心的线程查完了：LPARAM 是 Box<Vec<String>>（来源程序名）
@@ -310,39 +304,13 @@ fn mica_margins(dpi: f32) -> MARGINS {
 fn build(snap: Snapshot, config: Config, base_rules: Rules) -> Result<State> {
     layer::register(CLASS, Some(wndproc));
     let g = gfx::get()?;
-    let (work, init_dpi) = layer::popup_monitor(false);
-    let k = init_dpi / 96.0;
-    let w_px = (WIN_W * k).round() as i32;
-    let h_px = (WIN_H * k).round() as i32;
-    let x = work.left + ((work.right - work.left) - w_px) / 2;
-    let y = work.top + ((work.bottom - work.top) - h_px) / 2;
-
-    let (hwnd, edit_hwnd, edit_font, edit_brush, icon, dpi, mica) = unsafe {
+    // 建窗、云母、窗口图标、绘图目标（和引导共用，见 host.rs）；EDIT 子控件建在绘图目标之后
+    let host::Framed { hwnd, icon, dpi, mica, rt } =
+        host::create_framed(&g, CLASS, w!("屏风 设置"), (WIN_W, WIN_H), mica_margins)?;
+    let (edit_hwnd, edit_font, edit_brush) = unsafe {
         let inst = GetModuleHandleW(None)?;
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(WS_EX_APPWINDOW.0),
-            CLASS,
-            w!("屏风 设置"),
-            WS_POPUP | WS_CLIPCHILDREN | WS_MINIMIZEBOX | WS_SYSMENU,
-            x,
-            y,
-            w_px,
-            h_px,
-            None,
-            None,
-            Some(inst.into()),
-            None,
-        )?;
-        let dpi = GetDpiForWindow(hwnd).max(96) as f32;
-        let mica = layer::apply_window_chrome(hwnd, Some(mica_margins(dpi)));
-        let icon = tray::app_hicon(&super::app_icon::NORMAL);
-        if let Some(ic) = icon {
-            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(ic.0 as isize)));
-            let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(ic.0 as isize)));
-        }
-
         // 关键词输入用的系统 EDIT 子控件（默认隐藏，点「＋ 添加」后摆到对应位置并显示）
-        let edit_hwnd = CreateWindowExW(
+        let edit_hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("EDIT"),
             PCWSTR::null(),
@@ -355,7 +323,16 @@ fn build(snap: Snapshot, config: Config, base_rules: Rules) -> Result<State> {
             None,
             Some(inst.into()),
             None,
-        )?;
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                if let Some(ic) = icon {
+                    let _ = DestroyIcon(ic);
+                }
+                let _ = DestroyWindow(hwnd);
+                return Err(e);
+            }
+        };
         let edit_font = make_edit_font(dpi);
         let edit_brush = CreateSolidBrush(COLORREF(0x00FF_FFFF));
         let _ = SendMessageW(edit_hwnd, WM_SETFONT, Some(WPARAM(edit_font.0 as usize)), Some(LPARAM(0)));
@@ -366,29 +343,8 @@ fn build(snap: Snapshot, config: Config, base_rules: Rules) -> Result<State> {
                 unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
             >(prev))
         });
-        (hwnd, edit_hwnd, edit_font, edit_brush, icon, dpi, mica)
+        (edit_hwnd, edit_font, edit_brush)
     };
-
-    let mut rc = RECT::default();
-    unsafe {
-        let _ = GetClientRect(hwnd, &mut rc);
-    }
-    let rt =
-        match g.create_hwnd_rt(hwnd, (rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32, dpi, mica)
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                unsafe {
-                    let _ = DeleteObject(HGDIOBJ(edit_font.0));
-                    let _ = DeleteObject(HGDIOBJ(edit_brush.0));
-                    if let Some(ic) = icon {
-                        let _ = DestroyIcon(ic);
-                    }
-                    let _ = DestroyWindow(hwnd);
-                }
-                return Err(e);
-            }
-        };
     let app_icons = load_app_icons(&g, &base_rules, &config, (32.0 * dpi / 96.0).round() as u32);
 
     Ok(State {
@@ -561,14 +517,6 @@ pub(super) fn hover_rects(hits: &[(R, HitTarget)], targets: [Option<&HitTarget>;
     hits.iter().filter(|(_, t)| targets.iter().flatten().any(|x| *x == t)).map(|(r, _)| r.inflate(6.0)).collect()
 }
 
-fn hit_test(hits: &[(R, HitTarget)], x: f32, y: f32) -> Option<HitTarget> {
-    hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, t)| t.clone())
-}
-
-fn dip(px: i32, dpi: f32) -> f32 {
-    px as f32 * 96.0 / dpi
-}
-
 enum Action {
     Close,
     Invalidate,
@@ -596,15 +544,7 @@ enum Action {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(hwnd, msg, wp, lp)));
-    match r {
-        Ok(Some(v)) => v,
-        Ok(None) => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
-        Err(_) => {
-            close();
-            LRESULT(0)
-        }
-    }
+    host::guarded(hwnd, msg, wp, lp, handle, close)
 }
 
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -623,7 +563,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         return Some(LRESULT(0));
     }
-    let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+    let (x, y) = host::mouse_xy(lp);
     // 读 EDIT 文本会向子控件发同步消息 WM_GETTEXT，先在借用外读出来
     let committed_kw = if msg == WM_KW_COMMIT {
         STATE
@@ -685,14 +625,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 Some(LRESULT(0))
             }
             WM_SIZE => {
-                let mut rc = RECT::default();
-                unsafe {
-                    let _ = GetClientRect(hwnd, &mut rc);
-                    let _ = st.rt.Resize(&D2D_SIZE_U {
-                        width: (rc.right - rc.left).max(1) as u32,
-                        height: (rc.bottom - rc.top).max(1) as u32,
-                    });
-                }
+                host::resize_rt(hwnd, &st.rt);
                 actions.push(Action::Invalidate);
                 Some(LRESULT(0))
             }
@@ -722,32 +655,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 }
                 Some(LRESULT(st.edit_brush.0 as isize))
             }
-            WM_NCHITTEST => {
-                let mut pt = POINT { x, y };
-                unsafe {
-                    let _ = ScreenToClient(hwnd, &mut pt);
-                }
-                let (dx, dy) = (dip(pt.x, st.dpi), dip(pt.y, st.dpi));
-                // 标题栏（关闭按钮以外）支持拖动窗口
-                if (0.0..TITLE_H).contains(&dy) && (0.0..WIN_W - 46.0).contains(&dx) {
-                    return Some(LRESULT(HTCAPTION as isize));
-                }
-                Some(LRESULT(HTCLIENT as isize))
-            }
+            // 标题栏（关闭按钮以外）支持拖动窗口
+            WM_NCHITTEST => Some(host::caption_hit(hwnd, lp, st.dpi, WIN_W, TITLE_H, 46.0)),
             WM_MOUSEMOVE => {
-                if !st.tracking {
-                    let mut t = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut t);
-                    }
-                    st.tracking = true;
-                }
-                let h = hit_test(&st.hits, dip(x, st.dpi), dip(y, st.dpi));
+                host::track_leave(hwnd, &mut st.tracking);
+                let h = host::hit(&st.hits, host::dip(x, st.dpi), host::dip(y, st.dpi));
                 if h != st.hover {
                     // 悬停变了：只重画旧的和新的那两块
                     let rects = hover_rects(&st.hits, [st.hover.as_ref(), h.as_ref()]);
@@ -768,10 +680,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             WM_SETCURSOR => {
                 if st.hover.is_some() {
-                    unsafe {
-                        SetCursor(LoadCursorW(None, IDC_HAND).ok());
-                    }
-                    return Some(LRESULT(1));
+                    return Some(host::hand_cursor());
                 }
                 None
             }
@@ -783,11 +692,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
-                st.pressed = hit_test(&st.hits, dip(x, st.dpi), dip(y, st.dpi));
+                st.pressed = host::hit(&st.hits, host::dip(x, st.dpi), host::dip(y, st.dpi));
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
-                let hit = hit_test(&st.hits, dip(x, st.dpi), dip(y, st.dpi));
+                let hit = host::hit(&st.hits, host::dip(x, st.dpi), host::dip(y, st.dpi));
                 if let Some(h) = hit
                     && st.pressed.take().as_ref() == Some(&h)
                 {

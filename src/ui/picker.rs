@@ -12,25 +12,23 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::{ID2D1HwndRenderTarget, ID2D1RenderTarget};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient};
 use windows::Win32::Graphics::Imaging::IWICBitmapSource;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetShellWindow, GetWindowRect, HTCAPTION, HTCLIENT,
-    IDC_HAND, LoadCursorW, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetWindowPos,
-    ShowWindow, WINDOW_EX_STYLE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE, WS_CLIPCHILDREN, WS_POPUP, WS_SYSMENU,
+    CreateWindowExW, DestroyWindow, GetClientRect, GetShellWindow, GetWindowRect, HTCAPTION, HTCLIENT, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_CLOSE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_PAINT, WM_SETCURSOR, WM_SIZE, WS_CLIPCHILDREN, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::{PCWSTR, Result, w};
 
 use super::gfx::{self, Gfx, R, theme};
+use super::host::{self, WM_MOUSELEAVE};
 use super::icons;
 use super::layer;
 use super::settings_pages::draw_app_icon;
@@ -40,7 +38,6 @@ use crate::store::rules::Rules;
 use crate::win::{self, process};
 
 const CLASS: PCWSTR = w!("PingfengPicker");
-const WM_MOUSELEAVE: u32 = 0x02A3;
 
 pub(super) const WIN_W: f32 = 440.0;
 pub(super) const WIN_H: f32 = 500.0;
@@ -338,20 +335,8 @@ fn render(st: &mut State) {
     }
 }
 
-fn hit_test(hits: &[(R, Hit)], x: f32, y: f32) -> Option<Hit> {
-    hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
-}
-
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(hwnd, msg, wp, lp)));
-    match r {
-        Ok(Some(v)) => v,
-        Ok(None) => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
-        Err(_) => {
-            close();
-            LRESULT(0)
-        }
-    }
+    host::guarded(hwnd, msg, wp, lp, handle, close)
 }
 
 enum Action {
@@ -363,7 +348,7 @@ enum Action {
 }
 
 fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-    let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+    let (x, y) = host::mouse_xy(lp);
     let mut action = Action::None;
     let res = STATE.with(|s| {
         let mut b = s.try_borrow_mut().ok()?;
@@ -383,14 +368,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 Some(LRESULT(0))
             }
             WM_SIZE => {
-                let mut rc = RECT::default();
-                unsafe {
-                    let _ = GetClientRect(hwnd, &mut rc);
-                    let _ = st.rt.Resize(&D2D_SIZE_U {
-                        width: (rc.right - rc.left).max(1) as u32,
-                        height: (rc.bottom - rc.top).max(1) as u32,
-                    });
-                }
+                host::resize_rt(hwnd, &st.rt);
                 action = Action::Invalidate;
                 Some(LRESULT(0))
             }
@@ -411,19 +389,8 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 Some(LRESULT(HTCLIENT as isize))
             }
             WM_MOUSEMOVE => {
-                if !st.tracking {
-                    let mut t = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    unsafe {
-                        let _ = TrackMouseEvent(&mut t);
-                    }
-                    st.tracking = true;
-                }
-                let h = hit_test(&st.hits, dip(x), dip(y));
+                host::track_leave(hwnd, &mut st.tracking);
+                let h = host::hit(&st.hits, dip(x), dip(y));
                 if h != st.hover {
                     st.hover = h;
                     action = Action::Invalidate;
@@ -440,10 +407,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             WM_SETCURSOR => {
                 if st.hover.is_some() {
-                    unsafe {
-                        SetCursor(LoadCursorW(None, IDC_HAND).ok());
-                    }
-                    return Some(LRESULT(1));
+                    return Some(host::hand_cursor());
                 }
                 None
             }
@@ -454,11 +418,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
-                st.pressed = hit_test(&st.hits, dip(x), dip(y));
+                st.pressed = host::hit(&st.hits, dip(x), dip(y));
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
-                let hit = hit_test(&st.hits, dip(x), dip(y));
+                let hit = host::hit(&st.hits, dip(x), dip(y));
                 if hit.is_some() && st.pressed.take() == hit {
                     action = match hit {
                         Some(Hit::Close) => Action::Close,
