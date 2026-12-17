@@ -228,9 +228,29 @@ pub fn get() -> Result<Rc<Gfx>> {
             return Ok(x.clone());
         }
         let x = Rc::new(Gfx::new(true)?);
+        GFX_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         *g.borrow_mut() = Some(x.clone());
         Ok(x)
     })
+}
+
+/// 每建一次绘图设备加一：延迟收缩内存时据此判断这期间有没有又打开界面
+static GFX_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 界面全关之后多久收缩内存
+const SHRINK_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 界面全关了：30 秒后（这期间没再打开界面）把空闲的堆内存还给系统、收缩工作集（打磨方案 P8）。
+/// 打开过界面后 WARP 和 DirectWrite 用过的堆不会自己还回去，私有内存一直停在打开时的水平。
+fn shrink_later() {
+    let gen_now = GFX_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let _ = std::thread::Builder::new().name("shrink".into()).spawn(move || {
+        std::thread::sleep(SHRINK_AFTER);
+        if GFX_GEN.load(std::sync::atomic::Ordering::Acquire) != gen_now {
+            return;
+        }
+        crate::win::shrink_memory();
+    });
 }
 
 /// 没有窗口在用了就释放设备（窗口关掉后调）。
@@ -239,6 +259,7 @@ pub fn trim() {
         let mut b = g.borrow_mut();
         if b.as_ref().is_some_and(|x| Rc::strong_count(x) == 1) {
             *b = None;
+            shrink_later();
         }
     });
 }

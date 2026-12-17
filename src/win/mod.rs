@@ -111,6 +111,30 @@ pub fn styles(hwnd: HWND) -> (u32, u32) {
     unsafe { (GetWindowLongW(hwnd, GWL_STYLE) as u32, GetWindowLongW(hwnd, GWL_EXSTYLE) as u32) }
 }
 
+/// 把各个堆里空闲的内存还给系统，再收缩工作集（界面全关一段时间后调）。返回收缩前后的私有内存（字节）。
+pub fn shrink_memory() -> (usize, usize) {
+    use windows::Win32::System::Memory::{GetProcessHeaps, HEAP_FLAGS, HeapCompact};
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    let private = || unsafe {
+        let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+        let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut _, c.cb);
+        c.PrivateUsage
+    };
+    let before = private();
+    unsafe {
+        let mut heaps = [windows::Win32::Foundation::HANDLE::default(); 64];
+        let n = (GetProcessHeaps(&mut heaps) as usize).min(heaps.len());
+        for h in &heaps[..n] {
+            let _ = HeapCompact(*h, HEAP_FLAGS(0));
+        }
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+    let after = private();
+    tracing::info!("界面已关闭，收缩内存：私有内存 {:.1} MB → {:.1} MB", before as f64 / 1048576.0, after as f64 / 1048576.0);
+    (before, after)
+}
+
 /// 日志用的窗口描述。隐私边界（系统设计「数据与存储」）：只记类名和位置，不记窗口标题。
 pub fn describe(hwnd: HWND) -> String {
     let r = rect(hwnd);
