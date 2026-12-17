@@ -50,6 +50,10 @@ pub fn quit_running(timeout_ms: u32) -> QuitResult {
         let Ok(hwnd) = FindWindowW(w!("PingfengMain"), None) else { return QuitResult::NotRunning };
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        // 屏风以管理员身份运行而我们不是：消息会被 Windows 拦掉（UIPI），直接说清楚（打磨方案 B14）
+        if super::process::is_elevated(pid) && !super::process::self_elevated() {
+            return QuitResult::Elevated;
+        }
         let proc = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok();
         let msg = RegisterWindowMessageW(QUIT_MSG);
         if msg == 0 || PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)).is_err() {
@@ -98,4 +102,6 @@ pub enum QuitResult {
     NotRunning,
     Quit,
     Timeout,
+    /// 正在运行的屏风以管理员身份运行，普通权限发不了退出请求
+    Elevated,
 }

@@ -80,10 +80,14 @@ fn run() -> anyhow::Result<()> {
                 win::instance::QuitResult::NotRunning => "没有在运行的屏风",
                 win::instance::QuitResult::Quit => "正在运行的屏风已退出",
                 win::instance::QuitResult::Timeout => "等了 10 秒屏风还没退出",
+                win::instance::QuitResult::Elevated => "正在运行的屏风以管理员身份运行，普通权限没法让它退出",
             }
         );
-        if r == win::instance::QuitResult::Timeout {
-            std::process::exit(1);
+        // 退出码给安装包用：1 超时，2 对方是管理员身份
+        match r {
+            win::instance::QuitResult::Timeout => std::process::exit(1),
+            win::instance::QuitResult::Elevated => std::process::exit(2),
+            _ => {}
         }
         return Ok(());
     }

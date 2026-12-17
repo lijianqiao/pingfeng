@@ -62,7 +62,10 @@ Function QuitRunning
   File "/oname=$PLUGINSDIR\pingfeng.exe" "${EXE}"
   retry:
   ExecWait '"$PLUGINSDIR\pingfeng.exe" --quit' $0
-  ${If} $0 != 0
+  ${If} $0 == 2
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "屏风正以管理员身份运行，安装程序没法让它退出。请在任务栏右下角右键屏风图标，选「退出」，然后点「重试」。" IDRETRY retry
+    Abort
+  ${ElseIf} $0 != 0
     MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "屏风没能退出。请在任务栏右下角右键屏风图标，选「退出」，然后点「重试」。" IDRETRY retry
     Abort
   ${EndIf}
