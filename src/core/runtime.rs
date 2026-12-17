@@ -321,7 +321,12 @@ impl Runtime {
                     self.hidden.retain(|r| r.hwnd != rec.hwnd);
                     self.append(&Entry::RestoredWindow { hwnd: rec.hwnd });
                 } else {
-                    tracing::info!("放行的 {}（0x{:X}）已最小化，重新隐藏", rec.exe, rec.hwnd);
+                    tracing::info!(
+                        "放行的 {}（0x{:X}）已最小化或没被你点开（没成为前台），重新隐藏",
+                        rec.exe,
+                        rec.hwnd
+                    );
+                    self.released.remove(&rec.hwnd);
                     self.stats.rehidden += 1;
                     self.after_fast_hide(rec);
                 }

@@ -75,6 +75,11 @@ fn now_filetime() -> u64 {
     (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
 }
 
+/// 进程的 exe 名（不带路径）；打不开返回空串。
+pub fn exe_name_of(pid: u32) -> String {
+    image_path(pid).and_then(|p| p.rsplit('\\').next().map(str::to_string)).unwrap_or_default()
+}
+
 /// 进程 exe 的完整路径（取程序图标用）。进程已退出或没权限就 None。
 pub fn image_path(pid: u32) -> Option<String> {
     unsafe {

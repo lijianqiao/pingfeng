@@ -6,6 +6,8 @@
 //!   已清场（老板键清场）时不放行：按了就是藏（2026-12-16 定）。
 //! - 标题关键词：任何程序的主窗口标题命中关键词（浏览器看当前标签，或本轮「藏全部浏览器」）按主窗口处理；
 //!   标题变化（NAMECHANGE，比如切标签、打开另一个文件）命中时当场补藏。
+//! - 放行要确认（2026-12-17，v0.1.1，打磨方案 B5）：点了任务栏 / 托盘之后 1 秒内冒出来的窗口先放行，
+//!   但它（或同一进程的窗口）0.8 秒内要成为前台窗口才算你点开的；没有就是程序自己弹出来的，重新藏起。
 //! - 放行的窗口一最小化，立即重新隐藏；被关掉（隐藏或销毁）就不再恢复它。
 //! - 会议软件自己的消息通知按 popups 规则藏。
 //! - Windows 系统通知横幅（QQ 等）按 systemToasts 规则藏：一显示或一去掉云隐就藏，不放行、不恢复。
@@ -15,7 +17,7 @@
 //!
 //! 这里不写盘、不打日志，结果作为 Event 交给 core。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
 use windows::Win32::Foundation::HWND;
@@ -30,10 +32,17 @@ use crate::store::journal::WindowKind;
 use crate::store::rules::Rules;
 use crate::win::{self, process::ProcInfo};
 
+/// 放行后多久内要成为前台窗口
+const CONFIRM_MS: u32 = 800;
+
 #[derive(Default)]
 pub struct FastGuard {
     released: HashSet<u64>,
     generation: u64,
+    /// 刚放行、还没确认是你点开的：窗口 -> (pid, 截止时刻 tick32)
+    unconfirmed: HashMap<u64, (u32, u32)>,
+    /// 最近一次前台窗口变化：(pid, 时刻 tick32)
+    last_fg: (u32, u32),
 }
 
 impl FastGuard {
@@ -43,9 +52,48 @@ impl FastGuard {
         if g != self.generation {
             self.generation = g;
             self.released.clear();
+            self.unconfirmed.clear();
             return true;
         }
         false
+    }
+
+    /// 前台窗口变了（EVENT_SYSTEM_FOREGROUND）：同一进程的放行就算确认了。
+    pub fn on_foreground(&mut self, hwnd: HWND, now: u32) {
+        let pid = win::window_pid(hwnd);
+        self.last_fg = (pid, now);
+        self.unconfirmed.retain(|&raw, &mut (p, _)| raw != win::raw_of(hwnd) && p != pid);
+    }
+
+    /// 有没有等确认的放行（有就要开定时器）。
+    pub fn has_unconfirmed(&self) -> bool {
+        !self.unconfirmed.is_empty()
+    }
+
+    /// 到点还没成为前台的放行：是程序自己弹出来的，重新藏起。
+    pub fn expire(&mut self, shared: &Shared, now: u32) -> Vec<Event> {
+        let due: Vec<(u64, u32)> = self
+            .unconfirmed
+            .iter()
+            .filter(|&(_, &(_, deadline))| (now.wrapping_sub(deadline) as i32) >= 0)
+            .map(|(&raw, &(pid, _))| (raw, pid))
+            .collect();
+        let mut out = Vec::new();
+        for (raw, pid) in due {
+            self.unconfirmed.remove(&raw);
+            if !shared.guard_active() || !self.released.remove(&raw) {
+                continue;
+            }
+            let h = win::hwnd_of(raw);
+            if !win::is_window(h) || win::window_pid(h) != pid || !win::visible(h) {
+                continue;
+            }
+            let exe = crate::win::process::exe_name_of(pid);
+            let rec = capture(h, pid, &exe, WindowKind::Window);
+            hide(h);
+            out.push(Event::Rehidden { rec, closed: false });
+        }
+        out
     }
 
     pub fn on_event(
@@ -145,6 +193,11 @@ impl FastGuard {
         let strict = shared.strict.load(Ordering::Acquire);
         if !tool && !strict && shared.allow_release() && click != 0 && since <= rules.timing.intent_ms {
             self.released.insert(raw);
+            // 刚才前台已经切到这个进程了就不用再等确认
+            let (fg_pid, fg_at) = self.last_fg;
+            if !(fg_pid == pid && event_time.wrapping_sub(fg_at) <= rules.timing.intent_ms) {
+                self.unconfirmed.insert(raw, (pid, event_time.wrapping_add(CONFIRM_MS)));
+            }
             return Some(Event::Released { hwnd: raw, exe: info.exe.clone(), since_click_ms: since });
         }
         let kind = if tool { WindowKind::Popup } else { WindowKind::Window };

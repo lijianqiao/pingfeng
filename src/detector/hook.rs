@@ -15,9 +15,9 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, GetMessageW, KillTimer, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, SetTimer,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_TIMER, WM_USER,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW, KillTimer, MSG, OBJID_WINDOW, PM_NOREMOVE,
+    PeekMessageW, SetTimer, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_TIMER, WM_USER,
 };
 
 use super::share::ShareDetector;
@@ -34,6 +34,8 @@ struct HookState {
     classifier: Classifier,
     share: ShareDetector,
     guard: FastGuard,
+    /// 确认放行用的线程定时器 id（0 是没开）
+    confirm_timer: usize,
 }
 
 thread_local! {
@@ -86,6 +88,11 @@ unsafe extern "system" fn on_event(
 fn handle(st: &mut HookState, hwnd: HWND, event: u32, event_time: u32) {
     // 换代时不用再清分类缓存：缓存按 (pid, 创建时间) 认，pid 被复用会自己发现（win::process）
     st.guard.sync(&st.shared);
+    // 前台窗口变了：确认放行（见 guard::fast）
+    if event == EVENT_SYSTEM_FOREGROUND {
+        st.guard.on_foreground(hwnd, event_time);
+        return;
+    }
     let rg = st.shared.rules_gen();
     if rg != st.rules_gen {
         st.rules = st.shared.rules();
@@ -112,10 +119,33 @@ fn handle(st: &mut HookState, hwnd: HWND, event: u32, event_time: u32) {
     if let Some(ev) = st.guard.on_event(&st.shared, &st.rules, event, hwnd, info, event_time) {
         let _ = st.tx.send(ev);
     }
+    // 有等确认的放行：开一个 0.25 秒的定时器到点检查（没有就不开）
+    if st.guard.has_unconfirmed() && st.confirm_timer == 0 {
+        st.confirm_timer = unsafe { SetTimer(None, 0, CONFIRM_TICK_MS, None) };
+    }
 }
 
 /// 共享边框活性检查的间隔
 const LIVENESS_MS: u32 = 2_000;
+/// 确认放行的检查间隔
+const CONFIRM_TICK_MS: u32 = 250;
+
+/// 到点还没成为前台的放行重新藏起；都处理完了就关定时器。
+fn check_releases() {
+    STATE.with(|cell| {
+        let Ok(mut b) = cell.try_borrow_mut() else { return };
+        let Some(st) = b.as_mut() else { return };
+        for ev in st.guard.expire(&st.shared, win::tick32()) {
+            let _ = st.tx.send(ev);
+        }
+        if !st.guard.has_unconfirmed() && st.confirm_timer != 0 {
+            unsafe {
+                let _ = KillTimer(None, st.confirm_timer);
+            }
+            st.confirm_timer = 0;
+        }
+    });
+}
 
 fn check_alive() {
     STATE.with(|cell| {
@@ -148,6 +178,7 @@ pub fn spawn(shared: Arc<Shared>, tx: Sender<Event>) -> std::io::Result<(JoinHan
             tx,
             share: ShareDetector::default(),
             guard: FastGuard::default(),
+            confirm_timer: 0,
         };
         // 屏风启动时如果已经在共享，补发共享开始
         for input in st.share.initial_scan(&st.rules, &mut st.classifier) {
@@ -161,6 +192,8 @@ pub fn spawn(shared: Arc<Shared>, tx: Sender<Event>) -> std::io::Result<(JoinHan
             vec![
                 // CREATE(8000) DESTROY(8001) SHOW(8002) HIDE(8003)
                 SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, None, Some(on_event), 0, 0, flags),
+                // 前台窗口变化：确认放行的窗口是不是你点开的
+                SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_event), 0, 0, flags),
                 SetWinEventHook(
                     EVENT_SYSTEM_MINIMIZESTART,
                     EVENT_SYSTEM_MINIMIZEEND,
@@ -196,7 +229,11 @@ pub fn spawn(shared: Arc<Shared>, tx: Sender<Event>) -> std::io::Result<(JoinHan
         unsafe {
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 if msg.message == WM_TIMER && msg.hwnd.0.is_null() {
-                    check_alive();
+                    if msg.wParam.0 == timer {
+                        check_alive();
+                    } else {
+                        check_releases();
+                    }
                     continue;
                 }
                 DispatchMessageW(&msg);
