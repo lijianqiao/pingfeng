@@ -146,7 +146,7 @@ fn force_release(hb: &Heartbeat) {
         tracing::info!("主进程已经自己恢复完了");
         return;
     }
-    let unmuted = crate::muter::restore_records(&pending.audio);
+    let (unmuted, _) = crate::muter::restore_records(&pending.audio);
     let (shown, _, _) = window::restore_logged(&pending.windows);
     let trays = tray::restore_records(&pending.trays);
     tracing::warn!("主进程没有响应，看门狗按恢复日志恢复了 {shown} 个窗口、{unmuted} 路声音、{trays} 个托盘图标");

@@ -1,6 +1,6 @@
 [package]
 name = "pingfeng"
-version = "0.1.1"
+version = "0.1.3"
 edition = "2024"
 description = "屏风：开会共享屏幕时，替你藏好聊天、弹窗和声音"
 publish = false

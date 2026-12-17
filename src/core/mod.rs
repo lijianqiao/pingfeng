@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::store::config::Config;
-use crate::store::journal::{TrayRecord, WindowRecord};
+use crate::store::journal::{AudioRecord, TrayRecord, WindowRecord};
 use crate::store::rules::Rules;
 use machine::{Input, Mode};
 
@@ -211,8 +211,9 @@ pub enum Event {
     Released { hwnd: u64, exe: String, since_click_ms: u32 },
     /// 放行的窗口被最小化或关闭，已重新隐藏 / 恢复保护
     Rehidden { rec: WindowRecord, closed: bool },
-    /// 音频线程完成一轮恢复
-    AudioRestored { unmuted: usize },
+    /// 音频线程完成一轮恢复（或补恢复了之前挂着的待恢复会话）。
+    /// pending 是仍留在恢复日志里、等对方程序下次发声建会话时补恢复的路数。
+    AudioRestored { unmuted: usize, pending: usize },
     /// 界面改了配置（core 负责存盘、生效）
     Config(Box<Config>),
     /// 托盘右键菜单 / 弹窗「窗口找回」
@@ -285,6 +286,11 @@ pub enum AudioCmd {
     Unmute,
     /// 已清场中名单改了：按新规则当场补静音、取消已不在名单里的程序的静音
     Rules,
+    /// 「窗口找回」里有当前没扫到活跃会话的记录：交给音频线程挂着，对方下次发声建会话时当场取消静音
+    RestorePending {
+        records: Vec<AudioRecord>,
+        in_journal: bool,
+    },
     Quit,
 }
 

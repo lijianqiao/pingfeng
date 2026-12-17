@@ -122,11 +122,15 @@ fn run() -> anyhow::Result<()> {
     };
     tracing::info!("屏风 {} 启动，数据目录 {}", env!("CARGO_PKG_VERSION"), paths::data_dir().display());
 
-    // 上次崩溃或被强杀时没恢复完的窗口和声音，先还回去
+    // 上次崩溃或被强杀时没恢复完的窗口和声音，先还回去；对方暂无音频会话的留给音频线程等发声时补恢复
     let journal = paths::journal_file();
-    if let Err(e) = restorer::recover(&journal) {
-        tracing::error!("按恢复日志恢复失败：{e:#}");
-    }
+    let leftover_audio = match restorer::recover(&journal) {
+        Ok(left) => left,
+        Err(e) => {
+            tracing::error!("按恢复日志恢复失败：{e:#}");
+            Vec::new()
+        }
+    };
     if recover_only {
         tracing::info!("--recover 完成");
         return Ok(());
@@ -174,7 +178,8 @@ fn run() -> anyhow::Result<()> {
     // core 线程退出时丢掉 done_tx，等它的人就知道恢复做完了
     let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(0);
 
-    let audio = muter::spawn(shared.clone(), audio_rx, ev_tx.clone(), journal.clone())?;
+    let initial_deferred = leftover_audio.len();
+    let audio = muter::spawn(shared.clone(), audio_rx, ev_tx.clone(), journal.clone(), leftover_audio)?;
     let link = core::runtime::UiLink { tx: ui_tx, hwnd: ui_hwnd.0 as usize as u64 };
     let runtime = core::runtime::Runtime::new(
         shared.clone(),
@@ -184,7 +189,8 @@ fn run() -> anyhow::Result<()> {
         config.clone(),
         config_path.clone(),
         link,
-    )?;
+    )?
+    .with_deferred_audio(initial_deferred);
     let core = std::thread::Builder::new().name("core".into()).spawn(move || {
         let _done = done_tx;
         runtime.run(ev_rx);

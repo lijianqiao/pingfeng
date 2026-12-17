@@ -96,6 +96,8 @@ pub struct Runtime {
     focus_hwnd: Option<u64>,
     /// 已让音频线程取消静音，还没收到回执
     audio_pending: bool,
+    /// 恢复日志里还有几路声音因对方暂无音频会话而留待下次发声补恢复（> 0 时不归档清空日志）
+    audio_deferred: usize,
     stats: Stats,
     /// 启动时读到的基础规则（内置或本地 rules.json，用来套 config 重新生成规则）
     base_rules: Rules,
@@ -176,6 +178,7 @@ impl Runtime {
             released: HashSet::new(),
             focus_hwnd: None,
             audio_pending: false,
+            audio_deferred: 0,
             stats: Stats::default(),
             config,
             config_path,
@@ -193,6 +196,12 @@ impl Runtime {
             locked_presses: Vec::new(),
             beat_next: 0,
         })
+    }
+
+    /// 启动恢复时有暂未能当场取消静音的记录：在对方发声补恢复完之前暂不归档清空日志。
+    pub fn with_deferred_audio(mut self, count: usize) -> Self {
+        self.audio_deferred = count;
+        self
     }
 
     pub fn run(mut self, rx: Receiver<Event>) {
@@ -346,9 +355,14 @@ impl Runtime {
                     self.after_fast_hide(rec);
                 }
             }
-            Event::AudioRestored { unmuted } => {
-                tracing::info!("声音已恢复 {unmuted} 路");
+            Event::AudioRestored { unmuted, pending } => {
+                if pending > 0 {
+                    tracing::info!("声音已恢复 {unmuted} 路，另有 {pending} 路会话暂不可用，等下次发声时补恢复");
+                } else {
+                    tracing::info!("声音已恢复 {unmuted} 路");
+                }
                 self.audio_pending = false;
+                self.audio_deferred = pending;
                 self.clear_journal_if_done();
             }
             Event::Config(c) => self.set_config(*c),
@@ -700,7 +714,7 @@ impl Runtime {
                 .unwrap_or_default();
             (done, false)
         };
-        let unmuted = muter::restore_records(&records.audio);
+        let (unmuted, leftover_audio) = muter::restore_records(&records.audio);
         let trays = tray::restore_records(&records.trays);
         let mut recovered = 0usize;
         for rec in records.windows.iter().rev().filter(|r| r.kind.restorable()) {
@@ -712,8 +726,30 @@ impl Runtime {
                 recovered += 1;
             }
         }
-        if from_current && let Err(e) = self.journal.archive(&win::file_stamp(), KEEP_DONE) {
-            tracing::warn!("找回后归档恢复日志失败：{e}");
+        if from_current {
+            if leftover_audio.is_empty() {
+                self.audio_deferred = 0;
+                if let Err(e) = self.journal.archive(&win::file_stamp(), KEEP_DONE) {
+                    tracing::warn!("找回后归档恢复日志失败：{e}");
+                }
+            } else {
+                let left_keys: HashSet<&str> = leftover_audio.iter().map(|r| r.key.as_str()).collect();
+                for w in &records.windows {
+                    self.append(&Entry::RestoredWindow { hwnd: w.hwnd });
+                }
+                for t in &records.trays {
+                    self.append(&Entry::RestoredTray { hwnd: t.hwnd, uid: t.uid });
+                }
+                for a in &records.audio {
+                    if !left_keys.contains(a.key.as_str()) {
+                        self.append(&Entry::RestoredAudio { key: a.key.clone() });
+                    }
+                }
+                self.audio_deferred = leftover_audio.len();
+            }
+        }
+        if !leftover_audio.is_empty() {
+            let _ = self.audio.send(AudioCmd::RestorePending { records: leftover_audio, in_journal: from_current });
         }
         tracing::info!("窗口找回完成：找回 {recovered} 个窗口，恢复 {unmuted} 路声音，放回 {trays} 个托盘图标");
         if recovered > 0 && unmuted > 0 {
@@ -960,6 +996,7 @@ impl Runtime {
             && self.hung.is_empty()
             && self.tray_hidden.is_empty()
             && !self.audio_pending
+            && self.audio_deferred == 0
             && let Err(e) = self.journal.archive(&win::file_stamp(), KEEP_DONE)
         {
             tracing::warn!("归档恢复日志失败：{e}");
@@ -974,9 +1011,10 @@ impl Runtime {
         let deadline = Instant::now() + Duration::from_secs(2);
         while self.audio_pending {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(Event::AudioRestored { unmuted }) => {
+                Ok(Event::AudioRestored { unmuted, pending }) => {
                     tracing::info!("声音已恢复 {unmuted} 路");
                     self.audio_pending = false;
+                    self.audio_deferred = pending;
                 }
                 Ok(_) => {}
                 Err(_) => {
@@ -989,7 +1027,11 @@ impl Runtime {
         if !self.hung.is_empty() {
             tracing::warn!("{} 个窗口所在程序未响应，没能恢复，下次启动会按恢复日志补上", self.hung.len());
         }
+        if self.audio_deferred > 0 {
+            tracing::info!("{} 路声音所在程序暂无音频会话，保留在恢复日志里，下次启动后补恢复", self.audio_deferred);
+        }
         if !self.audio_pending
+            && self.audio_deferred == 0
             && self.hidden.is_empty()
             && self.hung.is_empty()
             && let Err(e) = self.journal.archive(&win::file_stamp(), KEEP_DONE)
