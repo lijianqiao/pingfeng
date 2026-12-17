@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use super::rules::{ProtectedApp, Rules};
 
-pub const CONFIG_VERSION: u32 = 1;
+/// 第 2 版（2026-12-17，v0.1.1）：去掉没实现的 antiFlash；新增 features.toastOnly / toastApps（v0.1.0 已有）。
+/// 旧字段读到就忽略，缺的字段用默认值，所以升级只改版本号。
+pub const CONFIG_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -185,7 +187,7 @@ impl Config {
         match serde_json::from_str::<Config>(&text) {
             Ok(mut c) => {
                 let why = if c.version < CONFIG_VERSION {
-                    // 以后有字段改名时在这里逐级迁移；目前只有第 1 版
+                    // 以后有字段改名时在这里逐级迁移；第 1 → 2 版只删了字段，不用迁移
                     format!("config.json 从第 {} 版升级到第 {CONFIG_VERSION} 版", c.version)
                 } else {
                     "使用 config.json".to_string()
@@ -380,6 +382,23 @@ mod tests {
         // 旧版本自己加的程序没有 path / family：默认整套一起藏
         let c: Config = serde_json::from_str(r#"{"customApps":[{"name":"记事本","exe":"notepad.exe"}]}"#).unwrap();
         assert!(c.custom_apps[0].family && c.custom_apps[0].enabled && c.custom_apps[0].path.is_empty());
+    }
+
+    /// 第 1 版配置（带已删掉的 antiFlash）读得进来，升级到当前版本，保存时不再带旧字段。
+    #[test]
+    fn migrate_v1() {
+        let dir = std::env::temp_dir().join("pingfeng-test-config-v1");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"version":1,"antiFlash":true,"features":{"muteApps":false}}"#).unwrap();
+        let (c, why) = Config::load(&path);
+        assert_eq!(c.version, CONFIG_VERSION);
+        assert!(why.contains("升级"));
+        assert!(!c.features.mute_apps);
+        c.save(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("antiFlash"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

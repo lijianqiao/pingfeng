@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "timing": {
     "warnTimeoutMs": 2000,
     "endGraceMs": 150,

@@ -223,15 +223,62 @@ impl Rules {
         serde_json::from_str(text)
     }
 
+    /// 旧版本的本地覆盖规则按内置规则补全，返回补了几项：
+    /// - 内置有、覆盖文件没有的会议软件、名单程序，整条补上；
+    /// - 两边都有的会议软件：覆盖文件里开始信号是空的，用内置的预警 / 开始信号；开始信号相同的，补上「按创建认」。
+    pub fn merge_older(&mut self, builtin: &Rules) -> usize {
+        let mut added = 0;
+        for b in &builtin.meeting_apps {
+            match self.meeting_apps.iter_mut().find(|a| a.id == b.id) {
+                None => {
+                    self.meeting_apps.push(b.clone());
+                    added += 1;
+                }
+                Some(a) if a.start_classes.is_empty() && !b.start_classes.is_empty() => {
+                    a.warn_classes = b.warn_classes.clone();
+                    a.start_classes = b.start_classes.clone();
+                    a.start_on_create = b.start_on_create;
+                    added += 1;
+                }
+                Some(a) if a.start_classes == b.start_classes && a.start_on_create != b.start_on_create => {
+                    a.start_on_create = b.start_on_create;
+                    added += 1;
+                }
+                _ => {}
+            }
+        }
+        for b in &builtin.protected_apps {
+            if !self.protected_apps.iter().any(|a| a.id == b.id) {
+                self.protected_apps.push(b.clone());
+                added += 1;
+            }
+        }
+        added
+    }
+
     pub fn builtin() -> Rules {
         Rules::parse(DEFAULT_RULES).expect("内置规则 rules/default.json 必须能解析")
     }
 
     /// 读本地覆盖文件；不存在或解析失败就用内置规则，并返回原因供日志记录。
+    /// 覆盖文件比内置规则旧时，按 id 补上它没有的会议软件和名单程序，并补全旧格式里没有的识别信号（打磨方案 B9）。
     pub fn load(override_path: &std::path::Path) -> (Rules, String) {
         match std::fs::read_to_string(override_path) {
             Ok(text) => match Rules::parse(&text) {
-                Ok(r) => (r, format!("使用本地规则 {}", override_path.display())),
+                Ok(mut r) => {
+                    let builtin = Rules::builtin();
+                    if r.version < builtin.version {
+                        let added = r.merge_older(&builtin);
+                        let why = format!(
+                            "使用本地规则 {}（第 {} 版，比内置的第 {} 版旧，已按内置规则补上 {added} 项）",
+                            override_path.display(),
+                            r.version,
+                            builtin.version
+                        );
+                        return (r, why);
+                    }
+                    (r, format!("使用本地规则 {}", override_path.display()))
+                }
                 Err(e) => (Rules::builtin(), format!("本地规则解析失败（{}），改用内置规则", e)),
             },
             Err(_) => (Rules::builtin(), "使用内置规则".to_string()),
@@ -286,6 +333,23 @@ impl Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 旧版本覆盖规则：腾讯会议没有开始信号、没有企业微信会议，补全后都和内置一致。
+    #[test]
+    fn merge_older_override() {
+        let builtin = Rules::builtin();
+        let mut old = builtin.clone();
+        old.version = 1;
+        old.meeting_apps.retain(|a| a.id != "wecom_meeting");
+        let tm = old.meeting_apps.iter_mut().find(|a| a.id == "tencent_meeting").unwrap();
+        tm.start_classes.clear();
+        tm.start_on_create = false;
+        let added = old.merge_older(&builtin);
+        assert_eq!(added, 2);
+        let tm = old.meeting_app_of("WeMeetApp.exe").unwrap();
+        assert!(tm.start_on_create && tm.start_classes == ["ScreenShareTrackerWindow"]);
+        assert!(old.meeting_app_of("wwmapp.exe").is_some());
+    }
 
     #[test]
     fn builtin_rules_parse() {

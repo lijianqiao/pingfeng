@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 /// 归档的 .done 恢复日志保留几份（系统设计「恢复与崩溃恢复」）
 pub const KEEP_DONE: usize = 5;
 
+/// 恢复日志格式版本（2026-12-17，v0.1.1）。每份日志第一行是 {"op":"meta","version":N}；
+/// 没有这一行的是第 1 版（v0.1.0 及以前），格式相同，照常读。
+pub const JOURNAL_VERSION: u32 = 2;
+
 /// 窗口位置，对应 Win32 WINDOWPLACEMENT，存成平台无关的结构。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Placement {
@@ -92,9 +96,20 @@ pub enum Entry {
     Window(WindowRecord),
     Audio(AudioRecord),
     Tray(TrayRecord),
-    RestoredWindow { hwnd: u64 },
-    RestoredAudio { key: String },
-    RestoredTray { hwnd: u64, uid: u32 },
+    RestoredWindow {
+        hwnd: u64,
+    },
+    RestoredAudio {
+        key: String,
+    },
+    RestoredTray {
+        hwnd: u64,
+        uid: u32,
+    },
+    /// 日志格式版本（每份日志第一行）
+    Meta {
+        version: u32,
+    },
 }
 
 /// 日志里还没恢复的项，按写入顺序。
@@ -105,6 +120,8 @@ pub struct Pending {
     pub trays: Vec<TrayRecord>,
     /// 读不懂的行数（截断的最后一行等）
     pub bad_lines: usize,
+    /// 日志格式版本（没有 meta 行的旧日志是 1）
+    pub version: u32,
 }
 
 impl Pending {
@@ -140,7 +157,9 @@ pub fn pending_from_text(text: &str) -> Pending {
             _ => {}
         }
     }
-    let mut out = Pending { bad_lines: bad, ..Default::default() };
+    let version =
+        entries.iter().find_map(|e| if let Entry::Meta { version } = e { Some(*version) } else { None }).unwrap_or(1);
+    let mut out = Pending { bad_lines: bad, version, ..Default::default() };
     let mut seen_w = HashSet::new();
     let mut seen_a = HashSet::new();
     let mut seen_t = HashSet::new();
@@ -196,10 +215,16 @@ impl Journal {
 
     /// 追加一条并立刻落到系统缓存。进程被杀也不会丢（断电丢了也无所谓，窗口状态也没了）。
     pub fn append(&mut self, e: &Entry) -> io::Result<()> {
-        let mut line = serde_json::to_string(e).map_err(io::Error::other)?;
-        line.push('\n');
-        self.file.write_all(line.as_bytes())?;
-        self.file.flush()
+        self.append_many(std::slice::from_ref(e))
+    }
+
+    /// 空日志先写一行格式版本。core 和音频线程各有一个追加句柄，偶尔都写一行也无妨（读的时候取第一个）。
+    fn meta_if_empty(&self, buf: &mut String) -> io::Result<()> {
+        if std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0) == 0 {
+            buf.push_str(&serde_json::to_string(&Entry::Meta { version: JOURNAL_VERSION }).map_err(io::Error::other)?);
+            buf.push('\n');
+        }
+        Ok(())
     }
 
     /// 一次追加多条，只 flush 一次（开始保护时整批窗口先记日志再动手）。
@@ -208,6 +233,7 @@ impl Journal {
             return Ok(());
         }
         let mut buf = String::new();
+        self.meta_if_empty(&mut buf)?;
         for e in es {
             buf.push_str(&serde_json::to_string(e).map_err(io::Error::other)?);
             buf.push('\n');
@@ -335,6 +361,17 @@ mod tests {
         assert_eq!(p.windows, vec![w(1, 10)]);
         assert_eq!(p.audio, vec![a]);
         assert_eq!(p.bad_lines, 1);
+    }
+
+    /// 第 1 版日志（没有 meta 行）照常读；第 2 版的 meta 行不算读不懂，版本号读得出来。
+    #[test]
+    fn versions_and_legacy() {
+        let legacy = format!("{}\n", serde_json::to_string(&Entry::Window(w(7, 0))).unwrap());
+        let p = pending_from_text(&legacy);
+        assert_eq!((p.version, p.windows.len(), p.bad_lines), (1, 1, 0));
+        let v2 = format!("{{\"op\":\"meta\",\"version\":2}}\n{legacy}");
+        let p = pending_from_text(&v2);
+        assert_eq!((p.version, p.windows.len(), p.bad_lines), (2, 1, 0));
     }
 
     #[test]
