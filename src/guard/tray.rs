@@ -252,7 +252,11 @@ impl Scanner {
             }
         }
         if tried > 0 {
-            tracing::debug!("托盘扫描：新扫 {tried} 个窗口，用时 {} ms", t0.elapsed().as_millis());
+            tracing::info!(
+                "托盘扫描：新扫 {tried} 个窗口，用时 {} ms，{} 个窗口排进后台慢扫",
+                t0.elapsed().as_millis(),
+                self.deep.len()
+            );
         }
         if self.icons.len() < before {
             tracing::debug!("托盘图标少了 {} 个（程序退出或去掉了图标）", before - self.icons.len());

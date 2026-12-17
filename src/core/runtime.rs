@@ -64,6 +64,20 @@ struct Stats {
     toasts: usize,
     released: usize,
     rehidden: usize,
+    /// 本轮快路径每次从事件到隐藏的毫秒数（结束保护时汇总成一行日志，和基线对比用）
+    fast_ms: Vec<u32>,
+}
+
+impl Stats {
+    /// 快路径延迟汇总：次数、中位数、最大。
+    fn fast_summary(&self) -> String {
+        if self.fast_ms.is_empty() {
+            return "快路径没有出手".into();
+        }
+        let mut v = self.fast_ms.clone();
+        v.sort_unstable();
+        format!("快路径 {} 次，延迟中位 {} ms、最大 {} ms", v.len(), v[v.len() / 2], v[v.len() - 1])
+    }
 }
 
 pub struct Runtime {
@@ -307,6 +321,7 @@ impl Runtime {
                     rec.class,
                     rec.kind
                 );
+                self.stats.fast_ms.push(latency_ms);
                 self.after_fast_hide(rec);
             }
             Event::Released { hwnd, exe, since_click_ms } => {
@@ -923,13 +938,14 @@ impl Runtime {
         }
         let s = &self.stats;
         tracing::info!(
-            "结束保护：恢复 {ok} 个（已关闭 {gone}，仍不可见 {still}），放回托盘图标 {trays} 个，用时 {} ms；本轮共藏窗口 {} 次、弹窗 {} 个、系统通知横幅 {} 次，放行 {} 次，重新隐藏 {} 次",
+            "结束保护：恢复 {ok} 个（已关闭 {gone}，仍不可见 {still}），放回托盘图标 {trays} 个，用时 {} ms；本轮共藏窗口 {} 次、弹窗 {} 个、系统通知横幅 {} 次，放行 {} 次，重新隐藏 {} 次；{}",
             t0.elapsed().as_millis(),
             s.windows,
             s.popups,
             s.toasts,
             s.released,
-            s.rehidden
+            s.rehidden,
+            s.fast_summary()
         );
         self.released.clear();
         self.clear_journal_if_done();
