@@ -1,0 +1,24 @@
+# 每次推送到 master、每个 PR：格式、clippy（警告算错）、单元测试和回放测试。
+# 系统设计「工程结构、依赖、构建发布 · 持续集成」。
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: 格式
+        run: cargo fmt --check
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: 单元测试和回放测试
+        run: cargo test

@@ -94,6 +94,10 @@ cargo run --release --example bench       # 性能基准（每次发布前跑，
 - 窗口类名、进程名只放在 `rules/default.json`，不要硬编码在逻辑里；类名匹配用前缀/后缀，不写死版本号（微信的 `Qt51514...` 会随 Qt 版本变）。
 - 提交前跑 `cargo fmt`、`cargo clippy`、`cargo test`。
 
+## 持续集成
+
+.github/workflows/ci.yml：推送到 master 和 PR 时跑 fmt、clippy（警告算错）、测试；release.yml：推 v* 标签时打包并传到 Release。本地提交前照样自己跑一遍。
+
 ## Git
 
 - 单人开发，直接在 `master` 上提交。
