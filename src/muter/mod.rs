@@ -213,29 +213,11 @@ struct Muter {
     watch: Watch,
     new_tx: Sender<NewSession>,
     events: Sender<Event>,
-    /// 上次报给 core 的本轮静音程序数
-    reported: usize,
     /// 暂停播放（本轮暂停了哪些）
     media: media::Media,
 }
 
 impl Muter {
-    /// 本轮静音了哪些程序（exe 名，去重）。
-    fn muted_programs(&self) -> Vec<String> {
-        let set: std::collections::BTreeSet<&String> =
-            self.round.touched.values().filter(|(prev, _)| !*prev).map(|(_, exe)| exe).collect();
-        set.into_iter().cloned().collect()
-    }
-
-    /// 把本轮静音的程序报给 core（提示和战报里的「N 静音」）。force：数目没变也报。
-    fn report_muted(&mut self, force: bool) {
-        let programs = self.muted_programs();
-        if force || programs.len() != self.reported {
-            self.reported = programs.len();
-            let _ = self.events.send(Event::AudioMuted { programs });
-        }
-    }
-
     /// 黑名单更新时同步最新规则并清进程缓存。
     fn sync_rules(&mut self) {
         let g = self.shared.rules_gen();
@@ -267,7 +249,6 @@ impl Muter {
         self.sync_rules();
         let info = self.classifier.get(n.session.pid);
         self.consider(&n.session, &info, Some(n.at));
-        self.report_muted(false);
     }
 
     /// 一个会话该不该静音、静音它。from_notify：新会话通知送来的时刻（日志里记从通知到静音用了多久）。
@@ -344,7 +325,6 @@ impl Muter {
             }
         }
         self.mute_new();
-        self.report_muted(false);
     }
 
     /// 取消本轮静音过的会话，返回取消了几路。
@@ -415,8 +395,6 @@ impl Muter {
                         self.watch.refresh(&self.new_tx);
                         self.mute_new();
                     }
-                    // 每次开始保护都回一次（core 等它出「已清场」提示）
-                    self.report_muted(true);
                 }
                 Some(Some(AudioCmd::Rules)) => {
                     if self.active {
@@ -426,14 +404,12 @@ impl Muter {
                 Some(Some(AudioCmd::Unmute)) => {
                     let unmuted = if self.active { self.unmute_all() } else { 0 };
                     self.active = false;
-                    self.reported = 0;
                     let _ = self.events.send(Event::AudioRestored { unmuted });
                     // 最后继续播放（只让被我们暂停的继续）
                     self.media.resume();
                 }
                 None => {
                     self.mute_new();
-                    self.report_muted(false);
                 }
                 Some(Some(AudioCmd::Quit)) | Some(None) => {
                     if self.active {
@@ -465,9 +441,7 @@ pub fn spawn(
                     }
                     AudioCmd::Quit => break,
                     AudioCmd::Rules => {}
-                    AudioCmd::Mute => {
-                        let _ = tx.send(Event::AudioMuted { programs: Vec::new() });
-                    }
+                    AudioCmd::Mute => {}
                 }
             }
             return;
@@ -486,7 +460,6 @@ pub fn spawn(
             watch: Watch::default(),
             new_tx,
             events: tx,
-            reported: 0,
             media: media::Media::default(),
         };
         m.run(rx, new_rx);

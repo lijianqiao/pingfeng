@@ -328,7 +328,6 @@ impl Runtime {
                 self.audio_pending = false;
                 self.clear_journal_if_done();
             }
-            Event::AudioMuted { programs } => tracing::debug!("本轮静音 {} 个程序", programs.len()),
             Event::Config(c) => self.set_config(*c),
             Event::Recover => self.recover(),
             Event::MiddleDouble => {

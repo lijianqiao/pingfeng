@@ -240,6 +240,7 @@ impl Rules {
 
     /// 需要藏和静音的 exe（已启用的）。
     #[allow(dead_code)] // 目前只有单测用
+    #[cfg(test)]
     pub fn protected_exes(&self) -> Vec<String> {
         self.protected_apps.iter().filter(|a| a.enabled).flat_map(|a| a.exe.iter().cloned()).collect()
     }

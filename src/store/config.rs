@@ -39,8 +39,6 @@ pub struct Config {
     pub hotkeys: Hotkeys,
     /// 严格模式：共享中任何情况都不放行（暂不进界面）
     pub strict_mode: bool,
-    /// 防闪兜底（暂不进界面，还没实现）
-    pub anti_flash: bool,
     /// 看过首次引导
     pub first_run_done: bool,
 }
@@ -169,7 +167,6 @@ impl Default for Config {
             switch_to: None,
             hotkeys: Hotkeys::default(),
             strict_mode: false,
-            anti_flash: false,
             first_run_done: false,
         }
     }

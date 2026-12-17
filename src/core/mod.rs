@@ -189,8 +189,6 @@ pub enum Event {
     Rehidden { rec: WindowRecord, closed: bool },
     /// 音频线程完成一轮恢复
     AudioRestored { unmuted: usize },
-    /// 本轮静音了哪些程序（开始保护后回一次，之后有变化再报）
-    AudioMuted { programs: Vec<String> },
     /// 界面改了配置（core 负责存盘、生效）
     Config(Box<Config>),
     /// 托盘右键菜单 / 弹窗「窗口找回」
