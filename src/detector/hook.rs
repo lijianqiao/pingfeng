@@ -15,9 +15,9 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GetMessageW,
-    KillTimer, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, SetTimer, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_TIMER, WM_USER,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, GetMessageW, KillTimer, MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, SetTimer,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_TIMER, WM_USER,
 };
 
 use super::share::ShareDetector;
@@ -54,6 +54,13 @@ unsafe extern "system" fn on_event(
     event_time: u32,
 ) {
     if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
+        return;
+    }
+    // 位置变化非常多：只看是不是横幅来源线程正盯着的那个横幅，是就做个记号，别的一概不管
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        if let Some(s) = GUARD_SHARED.get() {
+            s.toast_location_changed(win::raw_of(hwnd));
+        }
         return;
     }
     // 标题变化非常多，只在保护中才看（浏览器切到命中关键词的标签）
@@ -167,6 +174,16 @@ pub fn spawn(shared: Arc<Shared>, tx: Sender<Event>) -> std::io::Result<(JoinHan
                 SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(on_event), 0, 0, flags),
                 // 标题变化：浏览器切标签
                 SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(on_event), 0, 0, flags),
+                // 位置变化：放回去的系统通知横幅叠进来新通知时会变高
+                SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    None,
+                    Some(on_event),
+                    0,
+                    0,
+                    flags,
+                ),
             ]
         };
         if hooks.iter().any(|h| h.0.is_null()) {

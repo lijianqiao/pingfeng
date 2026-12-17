@@ -27,8 +27,10 @@ use crate::win;
 
 /// 露头后最多等多久读到来源
 const READ_WAIT_MS: u64 = 150;
-/// 放回后多久再读一遍
+/// 放回后多久再读一遍（兜底；横幅位置一变会马上读）
 const WATCH_EVERY_MS: u64 = 100;
+/// 放回后多久看一次「横幅位置变了」的记号
+const WATCH_TICK_MS: u64 = 10;
 /// 放回后最多看多久
 const WATCH_MAX_MS: u64 = 30_000;
 /// 放回时给快路径的放行时长
@@ -138,9 +140,19 @@ fn show_back(shared: &Shared, hwnd: u64) {
 
 /// 放回的横幅还开着时盯着：又叠进来勾选程序的通知就藏起。期间新投来的横幅留给外层处理。
 fn watch(shared: &Shared, r: &Reader, rx: &Receiver<u64>, hwnd: u64) {
+    shared.watch_toast(hwnd);
+    watch_inner(shared, r, rx, hwnd);
+    shared.watch_toast(0);
+}
+
+fn watch_inner(shared: &Shared, r: &Reader, rx: &Receiver<u64>, hwnd: u64) {
     let end = Instant::now() + Duration::from_millis(WATCH_MAX_MS);
     while Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(WATCH_EVERY_MS));
+        // 每 10 ms 看一次位置变化的记号，最多等 100 ms 兜底重读
+        let wait_end = Instant::now() + Duration::from_millis(WATCH_EVERY_MS);
+        while Instant::now() < wait_end && !shared.take_toast_moved() {
+            std::thread::sleep(Duration::from_millis(WATCH_TICK_MS));
+        }
         match rx.try_recv() {
             // 快路径又藏了一次（新通知让它重新露头）：交回外层重新判断
             Ok(next) if next == hwnd => {

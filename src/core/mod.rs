@@ -46,6 +46,10 @@ pub struct Shared {
     /// 横幅来源线程刚放回的横幅窗口和放行截止时刻（tick32）：快路径看到就不再藏它
     toast_pass_hwnd: AtomicU64,
     toast_pass_until: AtomicU32,
+    /// 横幅来源线程正盯着的、放回去的横幅窗口（0 是没有）；它的位置一变（叠进来新通知会变高），
+    /// 钩子线程置 toast_moved，横幅来源线程马上重读来源（打磨方案 B10）
+    toast_watch: AtomicU64,
+    toast_moved: AtomicBool,
     /// 规则快照（黑名单改动时由 core 替换；热路径靠 rules_gen 判断是否需要克隆新 Arc）
     rules: RwLock<Arc<Rules>>,
     /// 规则代次号：每次黑名单更新加一，钩子和音频线程据此刷新本地缓存
@@ -74,6 +78,8 @@ impl Shared {
             toast_apps: RwLock::new(Arc::new(Vec::new())),
             toast_pass_hwnd: AtomicU64::new(0),
             toast_pass_until: AtomicU32::new(0),
+            toast_watch: AtomicU64::new(0),
+            toast_moved: AtomicBool::new(false),
             rules: RwLock::new(Arc::new(rules)),
             rules_gen: AtomicU64::new(0),
             shell_classes,
@@ -129,6 +135,24 @@ impl Shared {
     pub fn pass_toast(&self, hwnd: u64, ms: u32) {
         self.toast_pass_until.store(crate::win::tick32().wrapping_add(ms), Ordering::Release);
         self.toast_pass_hwnd.store(hwnd, Ordering::Release);
+    }
+
+    /// 横幅来源线程开始 / 结束盯一个放回去的横幅（0 是结束）。
+    pub fn watch_toast(&self, hwnd: u64) {
+        self.toast_moved.store(false, Ordering::Release);
+        self.toast_watch.store(hwnd, Ordering::Release);
+    }
+
+    /// 钩子回调：这个窗口位置变了，是盯着的横幅就做个记号。
+    pub fn toast_location_changed(&self, hwnd: u64) {
+        if hwnd != 0 && self.toast_watch.load(Ordering::Acquire) == hwnd {
+            self.toast_moved.store(true, Ordering::Release);
+        }
+    }
+
+    /// 横幅来源线程取走「横幅位置变了」的记号。
+    pub fn take_toast_moved(&self) -> bool {
+        self.toast_moved.swap(false, Ordering::AcqRel)
     }
 
     /// 快路径：这个横幅窗口现在有放行标记吗。
