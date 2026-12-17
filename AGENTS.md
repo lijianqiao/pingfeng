@@ -74,6 +74,7 @@ cargo fmt
 .\target\release\pingfeng.exe             # 运行，控制台看日志
 .\target\release\pingfeng.exe --recover   # 只按恢复日志恢复一次然后退出
 .\target\release\pingfeng.exe --quit      # 让正在运行的屏风恢复全部后退出（安装包用）
+cargo run --release --example bench       # 性能基准（每次发布前跑，结果记进发布说明）
 .\scripts\package.ps1                     # 打安装包和便携版 zip，放在 target\dist\（要 NSIS 3）
 ```
 
