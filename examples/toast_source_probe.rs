@@ -196,7 +196,7 @@ mod imp {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
             for (raw, t_show) in rx {
-                for k in 0..4 {
+                for k in 0..30 {
                     let u = Instant::now();
                     let names = uia_names(HWND(raw as *mut _));
                     println!(

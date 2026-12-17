@@ -25,8 +25,9 @@ use windows::core::{BSTR, Interface};
 use crate::core::Shared;
 use crate::win;
 
-/// 露头后最多等多久读到来源
-const READ_WAIT_MS: u64 = 150;
+/// 露头后最多等多久读到来源。实测普通通知 20–40 ms 就能读到；托盘气泡通知第一次出现时
+/// 130 ms 还只有空的滚动容器，所以多等一会儿（读不到照样保持隐藏）
+const READ_WAIT_MS: u64 = 400;
 /// 放回后多久再读一遍（兜底；横幅位置一变会马上读）
 const WATCH_EVERY_MS: u64 = 100;
 /// 放回后多久看一次「横幅位置变了」的记号
